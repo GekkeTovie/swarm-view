@@ -5,7 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Swarm view</title>
   <meta name="description" content="Live overzicht van een lopende Freebuff-swarm: werkstromen, taken, team, beslissingen, agentcontext en samenhang.">
-  <link rel="icon" href="data:,">
+  <meta name="theme-color" content="#0b0d0c">
+  <meta name="color-scheme" content="dark">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Swarm view">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
   <link rel="stylesheet" href="./styles.css?v=3">
   <script src="./vendor/anime.min.js?v=3" defer></script>
   <script src="./vendor/three.min.js?v=3" defer></script>
@@ -48,5 +56,12 @@
     <section id="panel-graph" class="panel" role="tabpanel" aria-labelledby="tab-graph" tabindex="0" hidden></section>
     <noscript><p class="notice">Deze pagina werkt met JavaScript en leest de swarm-state van /api/state.</p></noscript>
   </main>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js').catch(function () {});
+      });
+    }
+  </script>
 </body>
 </html>

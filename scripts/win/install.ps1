@@ -1,5 +1,5 @@
 param(
-  [string]$Url = "https://swarm-view-4fwg1d-preview.freebuff.site",
+  [string]$Url = "https://swarm.tovie.it.com",
   [string]$Device = "",
   [string]$KeyFile = "",
   [string]$Python = "",
