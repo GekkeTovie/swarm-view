@@ -38,6 +38,29 @@ function deviceKey(device) {
   return `${DEVICE_PREFIX}${device}.json`;
 }
 
+const hasSubagents = (state) =>
+  Array.isArray(state.members) && state.members.some((member) => member && /subagent/i.test(String(member.role || '')));
+
+const withDeviceLabel = (value, label) => {
+  const text = String(value || '').trim();
+  if (!text) return label;
+  return text.endsWith(` · ${label}`) ? text : `${text} · ${label}`;
+};
+
+function labelSingleSource(source) {
+  const state = source.state;
+  const label = source.label || source.id;
+  const labelList = (list, field) =>
+    Array.isArray(list)
+      ? list.map((item) => (item && typeof item === 'object' ? { ...item, [field]: withDeviceLabel(item[field], label) } : item))
+      : list;
+  return {
+    ...state,
+    members: labelList(state.members, 'role'),
+    decisions: labelList(state.decisions, 'by'),
+  };
+}
+
 async function readDeviceSources(env) {
   const keys = [];
   let cursor;
@@ -109,8 +132,7 @@ function mergeStates(sources) {
     for (const member of sourceMembers) {
       if (!member || !member.id) continue;
       const copy = { ...member, id: `${prefix}${member.id}` };
-      const role = member.role || '';
-      copy.role = role ? `${role} · ${label}` : label;
+      copy.role = withDeviceLabel(member.role, label);
       members.push(copy);
     }
     for (const thread of sourceThreads) {
@@ -135,7 +157,7 @@ function mergeStates(sources) {
       if (!decision) continue;
       decisions.push({
         ...decision,
-        by: decision.by ? `${decision.by} · ${label}` : label,
+        by: withDeviceLabel(decision.by, label),
       });
     }
   }
@@ -179,7 +201,7 @@ function mergeStates(sources) {
 }
 
 async function handleGet(request, env) {
-  const devices = await readDeviceSources(env);
+  const devices = (await readDeviceSources(env)).filter((source) => hasSubagents(source.state));
 
   if (!devices.length) {
     const object = await env.FILES.get(LEGACY_KEY);
@@ -209,7 +231,7 @@ async function handleGet(request, env) {
     sources = [latestDone];
   }
 
-  const state = sources.length === 1 ? sources[0].state : mergeStates(sources);
+  const state = sources.length === 1 ? labelSingleSource(sources[0]) : mergeStates(sources);
   const text = JSON.stringify(state);
   const etag = await etagFor(text);
   if (strip(request.headers.get('if-none-match')) === strip(etag)) {

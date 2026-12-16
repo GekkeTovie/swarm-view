@@ -2,7 +2,8 @@
 """Automatic live bridge from Freebuff Desktop sessions to the swarm view.
 
 Reads the local Freebuff Desktop data (SQLite thread metadata + the Electron
-IndexedDB chat cache) and publishes the active chat sessions, their subagents,
+IndexedDB chat cache) and the Freebuff cloud chat API (active Code chats bound
+to this device) and publishes the active swarm sessions, their subagents,
 tasks, decisions and messages to the swarm view Worker API without any helper
 calls from the session itself.
 
@@ -13,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -43,6 +45,13 @@ DEFAULT_STATE_FILE = Path.home() / ".agents" / "swarm-view-live.json"
 DEFAULT_CONFIG_FILE = Path.home() / ".agents" / "swarm-view.json"
 DEFAULT_LOCK_FILE = Path.home() / ".agents" / "swarm-view-live.lock"
 DEFAULT_STOP_FILE = Path.home() / ".agents" / "swarm-view-bridge.stop"
+
+CLOUD_API_BASE = "https://www.codebuff.com"
+CLOUD_USER_AGENT = "Mozilla/5.0 SwarmViewBridge/1.2"
+DEFAULT_FREEBUFF_STATE = Path.home() / ".config" / "freebuff-desktop" / "state.json"
+DEFAULT_FREEBUFF_VAULT = DEFAULT_FREEBUFF_STATE.with_name("state.json.auth-secrets.json")
+CLOUD_ACTIVE_STATUSES = ("running", "queued", "in_progress", "in-progress", "streaming", "working", "active", "starting", "waiting")
+CLOUD_TERMINAL_STATUSES = ("completed", "complete", "success", "done", "finished", "failed", "error", "cancelled", "canceled", "blocked")
 
 MEMBER_MAX_MESSAGES = 10
 MEMBER_MAX_FILES = 30
@@ -427,6 +436,701 @@ def read_threads(projects_dir: Path):
 
 
 # ---------------------------------------------------------------------------
+# Freebuff cloud chats (active Code chats bound to this device)
+# ---------------------------------------------------------------------------
+
+def dpapi_unprotect(blob: bytes) -> bytes:
+    if os.name != "nt":
+        raise OSError("cloud-token alleen op Windows")
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.c_void_p)]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(DATA_BLOB), ctypes.POINTER(wt.LPWSTR), ctypes.POINTER(DATA_BLOB),
+        ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = wt.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    src_buf = ctypes.create_string_buffer(blob, len(blob))
+    src = DATA_BLOB(len(blob), ctypes.cast(src_buf, ctypes.c_void_p))
+    out = DATA_BLOB()
+    if not crypt32.CryptUnprotectData(ctypes.byref(src), None, None, None, None, 0, ctypes.byref(out)):
+        raise OSError(f"DPAPI-fout {ctypes.get_last_error()}")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(out.pbData)
+
+
+def aes_gcm_decrypt(key: bytes, blob: bytes) -> bytes:
+    if os.name != "nt":
+        raise OSError("cloud-token alleen op Windows")
+    import ctypes
+    import ctypes.wintypes as wt
+    if blob[:3] != b"v10":
+        raise ValueError("onbekende tokenversleuteling")
+    nonce, ciphertext, tag = blob[3:15], blob[15:-16], blob[-16:]
+
+    class AUTH_INFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.ULONG), ("dwInfoVersion", wt.ULONG),
+            ("pbNonce", ctypes.c_void_p), ("cbNonce", wt.ULONG),
+            ("pbAuthData", ctypes.c_void_p), ("cbAuthData", wt.ULONG),
+            ("pbTag", ctypes.c_void_p), ("cbTag", wt.ULONG),
+            ("pbMacContext", ctypes.c_void_p), ("cbMacContext", wt.ULONG),
+            ("cbAAD", wt.ULONG), ("cbData", ctypes.c_ulonglong), ("dwFlags", wt.ULONG),
+        ]
+
+    bcrypt = ctypes.WinDLL("bcrypt", use_last_error=True)
+    bcrypt.BCryptOpenAlgorithmProvider.argtypes = [ctypes.POINTER(ctypes.c_void_p), wt.LPCWSTR, wt.LPCWSTR, wt.ULONG]
+    bcrypt.BCryptOpenAlgorithmProvider.restype = ctypes.c_long
+    bcrypt.BCryptSetProperty.argtypes = [ctypes.c_void_p, wt.LPCWSTR, ctypes.c_void_p, wt.ULONG, wt.ULONG]
+    bcrypt.BCryptSetProperty.restype = ctypes.c_long
+    bcrypt.BCryptGenerateSymmetricKey.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wt.ULONG, ctypes.c_void_p, wt.ULONG, wt.ULONG]
+    bcrypt.BCryptGenerateSymmetricKey.restype = ctypes.c_long
+    bcrypt.BCryptDecrypt.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.ULONG, ctypes.c_void_p, ctypes.c_void_p, wt.ULONG, ctypes.c_void_p, wt.ULONG, ctypes.POINTER(wt.ULONG), wt.ULONG]
+    bcrypt.BCryptDecrypt.restype = ctypes.c_long
+    bcrypt.BCryptDestroyKey.argtypes = [ctypes.c_void_p]
+    bcrypt.BCryptDestroyKey.restype = ctypes.c_long
+    bcrypt.BCryptCloseAlgorithmProvider.argtypes = [ctypes.c_void_p, wt.ULONG]
+    bcrypt.BCryptCloseAlgorithmProvider.restype = ctypes.c_long
+    h_alg = ctypes.c_void_p()
+    if bcrypt.BCryptOpenAlgorithmProvider(ctypes.byref(h_alg), "AES", None, 0) != 0:
+        raise OSError("AES-provider niet beschikbaar")
+    try:
+        mode = ctypes.create_unicode_buffer("ChainingModeGCM")
+        if bcrypt.BCryptSetProperty(h_alg, "ChainingMode", mode, ctypes.sizeof(mode), 0) != 0:
+            raise OSError("AES-GCM niet ondersteund")
+        key_buf = ctypes.create_string_buffer(key, len(key))
+        h_key = ctypes.c_void_p()
+        if bcrypt.BCryptGenerateSymmetricKey(h_alg, ctypes.byref(h_key), None, 0, key_buf, len(key), 0) != 0:
+            raise OSError("AES-sleutel ongeldig")
+        try:
+            nonce_buf = ctypes.create_string_buffer(nonce, len(nonce))
+            tag_buf = ctypes.create_string_buffer(tag, len(tag))
+            ct_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+            out_buf = ctypes.create_string_buffer(len(ciphertext) + 16)
+            info = AUTH_INFO()
+            info.cbSize = ctypes.sizeof(AUTH_INFO)
+            info.dwInfoVersion = 1
+            info.pbNonce = ctypes.cast(nonce_buf, ctypes.c_void_p)
+            info.cbNonce = len(nonce)
+            info.pbTag = ctypes.cast(tag_buf, ctypes.c_void_p)
+            info.cbTag = len(tag)
+            result = wt.ULONG(0)
+            if bcrypt.BCryptDecrypt(h_key, ct_buf, len(ciphertext), ctypes.byref(info), None, 0, out_buf, len(out_buf), ctypes.byref(result), 0) != 0:
+                raise OSError("token ontsleutelen mislukt")
+            return out_buf.raw[:result.value]
+        finally:
+            bcrypt.BCryptDestroyKey(h_key)
+    finally:
+        bcrypt.BCryptCloseAlgorithmProvider(h_alg, 0)
+
+
+def cloud_subagent_name(prompt, display_name="", agent_id=""):
+    text = str(prompt or "")
+    match = re.search(r"subagent\s+[\"'\u201c\u201d\u2018\u2019]([^\"'\u201c\u201d\u2018\u2019]{1,60})", text, re.IGNORECASE)
+    if not match:
+        match = re.search(r"^\s*(?:name|naam)\s*[:=]\s*([A-Za-z0-9_.-]{1,40})", text, re.IGNORECASE | re.MULTILINE)
+    if match:
+        name = match.group(1).strip()
+    elif display_name and display_name.strip().lower() not in ("buffy subagent", "subagent", "agent"):
+        name = display_name.strip()
+    else:
+        name = f"subagent-{(agent_id or 'x')[-4:]}"
+    return short(name, 32) or "subagent"
+
+
+def cloud_tool_input(tool_name, tool_input):
+    if not isinstance(tool_input, dict):
+        return {}
+    if tool_name in ("write_file", "str_replace", "edit_file"):
+        path = str(tool_input.get("path") or "").replace("\\", "/").strip()
+        added = 0
+        removed = 0
+        if tool_name == "write_file":
+            content = tool_input.get("content")
+            if isinstance(content, str):
+                added = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+        elif tool_name == "str_replace":
+            for replacement in tool_input.get("replacements") or []:
+                if not isinstance(replacement, dict):
+                    continue
+                old_text = replacement.get("old") or replacement.get("oldString") or ""
+                new_text = replacement.get("new") or replacement.get("newString") or ""
+                added += str(new_text).count("\n") + (1 if new_text else 0)
+                removed += str(old_text).count("\n") + (1 if old_text else 0)
+        elif tool_name == "edit_file":
+            old_text = tool_input.get("old_string") or tool_input.get("oldString") or ""
+            new_text = tool_input.get("new_string") or tool_input.get("newString") or ""
+            if old_text or new_text:
+                added = str(new_text).count("\n") + (1 if new_text else 0)
+                removed = str(old_text).count("\n") + (1 if old_text else 0)
+        return {"path": path, "_added": added, "_removed": removed}
+    if tool_name == "spawn_agents":
+        agents = []
+        for entry in tool_input.get("agents") or []:
+            if isinstance(entry, dict):
+                agents.append({
+                    "name": str(entry.get("name") or ""),
+                    "prompt": str(entry.get("prompt") or ""),
+                })
+        return {"agents": agents}
+    result = {}
+    for key in ("path", "file_path", "pattern", "query"):
+        value = tool_input.get(key)
+        if isinstance(value, str):
+            result[key] = value[:300]
+    return result
+
+
+class FreebuffCloud:
+    def __init__(self, api_base=CLOUD_API_BASE):
+        self.api_base = api_base.rstrip("/")
+        self._token = None
+        self._key = None
+        self._secret_mtime = None
+        self._bindings = None
+        self._bindings_at = 0.0
+        self._buffy_cache = {}
+
+    def _load_key(self):
+        if self._key:
+            return self._key
+        local_state = Path(os.environ.get("APPDATA", "")) / "Freebuff" / "Local State"
+        if not local_state.exists():
+            raise OSError("Local State niet gevonden")
+        data = json.loads(local_state.read_text(encoding="utf-8"))
+        encrypted = base64.b64decode(data["os_crypt"]["encrypted_key"])
+        if encrypted[:5] == b"DPAPI":
+            encrypted = encrypted[5:]
+        self._key = dpapi_unprotect(encrypted)
+        return self._key
+
+    def _load_token(self, force=False):
+        if not DEFAULT_FREEBUFF_VAULT.exists():
+            raise OSError("auth-secrets niet gevonden")
+        mtime = DEFAULT_FREEBUFF_VAULT.stat().st_mtime
+        if self._token and not force and self._secret_mtime == mtime:
+            return self._token
+        vault = json.loads(DEFAULT_FREEBUFF_VAULT.read_text(encoding="utf-8"))
+        digest = hashlib.sha256(self.api_base.encode("utf-8")).hexdigest()
+        value = vault.get("auth/" + digest)
+        if not value:
+            raise OSError("geen cloud-token")
+        blob = base64.b64decode(value)
+        plain = aes_gcm_decrypt(self._load_key(), blob)
+        obj = json.loads(plain.decode("utf-8"))
+        token = str(obj.get("token") or "").strip()
+        if not token:
+            raise OSError("lege cloud-token")
+        self._token = token
+        self._secret_mtime = mtime
+        return token
+
+    def request(self, path, timeout=6.0):
+        for attempt in range(2):
+            token = self._load_token(force=attempt > 0)
+            request = urllib.request.Request(
+                self.api_base + path,
+                headers={
+                    "Authorization": "Bearer " + token,
+                    "x-freebuff-device-chats": "1",
+                    "Accept": "application/json",
+                    "User-Agent": CLOUD_USER_AGENT,
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as error:
+                if error.code == 401 and attempt == 0:
+                    self._token = None
+                    continue
+                raise RuntimeError(f"cloud HTTP {error.code}") from None
+            except Exception as error:
+                raise RuntimeError(f"cloud {type(error).__name__}") from None
+        raise RuntimeError("cloud 401")
+
+    def local_bindings(self):
+        now = time.time()
+        if self._bindings is not None and now - self._bindings_at < 15:
+            return self._bindings
+        try:
+            data = json.loads(DEFAULT_FREEBUFF_STATE.read_text(encoding="utf-8-sig"))
+        except Exception:
+            return None
+        binds = set()
+        for grant in data.get("deviceReconnectGrants") or []:
+            if not isinstance(grant, dict):
+                continue
+            host = str(grant.get("apiHost") or "").rstrip("/")
+            if host and host != self.api_base:
+                continue
+            for key in ("bindingId", "sessionId"):
+                value = str(grant.get(key) or "").strip().lower()
+                if value:
+                    binds.add(value)
+        self._bindings = binds
+        self._bindings_at = now
+        return binds
+
+    def list_chats(self, limit=100):
+        data = self.request(f"/api/v1/cloud/history/chats?limit={int(limit)}")
+        items = []
+        seen = set()
+        for source in (data.get("items"), data.get("pinnedItems")):
+            if not isinstance(source, list):
+                continue
+            for chat in source:
+                if not isinstance(chat, dict):
+                    continue
+                chat_id = str(chat.get("id") or "")
+                if chat_id and chat_id in seen:
+                    continue
+                seen.add(chat_id)
+                items.append(chat)
+        return items
+
+    def is_buffy_chat(self, chat_id):
+        if not chat_id:
+            return False
+        if chat_id in self._buffy_cache:
+            return self._buffy_cache[chat_id]
+        try:
+            chat = self.request(f"/api/v1/cloud/history/chats/{chat_id}", timeout=4.0)
+        except Exception:
+            return False
+        flagged = bool(chat.get("buffy")) or (
+            not chat.get("projectId") and str(chat.get("title") or "").strip().lower() == "buffy"
+        )
+        if len(self._buffy_cache) > 256:
+            self._buffy_cache.clear()
+        self._buffy_cache[chat_id] = flagged
+        return flagged
+
+
+class CloudRunState:
+    def __init__(self, chat, run_id, now_ms):
+        self.chat_id = str(chat.get("id") or "")
+        self.run_id = str(run_id)
+        self.title = str(chat.get("title") or "").strip()
+        latest = chat.get("latestRun") if isinstance(chat.get("latestRun"), dict) else {}
+        self.model = str(latest.get("model") or "")
+        self.prompt_preview = str(latest.get("promptPreview") or "")
+        self.created_ms = parse_iso_ms(latest.get("createdAt")) or now_ms
+        self.status = str(latest.get("status") or "running").lower()
+        self.error = ""
+        self.prompt = ""
+        self.items = []
+        self.last_event_id = "0"
+        self.last_event_ms = now_ms
+        self.started_ms = self.created_ms
+        terminal = self.status in CLOUD_TERMINAL_STATUSES
+        self.finished_ms = parse_iso_ms(latest.get("finishedAt")) or (now_ms if terminal else 0)
+        self.loaded = False
+        self.agent_seen = False
+        self.stale = False
+        self.last_error = ""
+
+    def update_chat(self, chat, now_ms):
+        title = str(chat.get("title") or "").strip()
+        if title:
+            self.title = title
+        latest = chat.get("latestRun") if isinstance(chat.get("latestRun"), dict) else {}
+        if latest.get("model"):
+            self.model = str(latest["model"])
+        if latest.get("promptPreview"):
+            self.prompt_preview = str(latest["promptPreview"])
+        if self.status not in CLOUD_TERMINAL_STATUSES and not self.finished_ms:
+            latest_status = str(latest.get("status") or "").lower()
+            if latest_status in CLOUD_TERMINAL_STATUSES:
+                self.finished_ms = parse_iso_ms(latest.get("finishedAt")) or now_ms
+
+    def apply_events(self, events, now_ms):
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("kind")
+            payload = event.get("payload")
+            if kind == "user":
+                if isinstance(payload, dict) and not self.prompt:
+                    prompt = payload.get("prompt")
+                    if isinstance(prompt, str) and prompt.strip():
+                        self.prompt = prompt
+                continue
+            if kind != "event" or not isinstance(payload, dict):
+                continue
+            ptype = str(payload.get("type") or "")
+            agent_id = str(payload.get("agentId") or "")
+            if ptype == "text":
+                text = payload.get("text")
+                if isinstance(text, str) and text.strip():
+                    self.items.append(("text", agent_id, text))
+            elif ptype == "tool_call":
+                tool_name = str(payload.get("toolName") or "")
+                tool_input = cloud_tool_input(tool_name, payload.get("input"))
+                if tool_name == "spawn_agents":
+                    self.agent_seen = True
+                self.items.append(("tool", agent_id, tool_name, tool_input))
+            elif ptype == "turn_changes":
+                changes = []
+                for change in payload.get("changes") or []:
+                    if not isinstance(change, dict):
+                        continue
+                    path = str(change.get("path") or "").replace("\\", "/").strip()
+                    if not path:
+                        continue
+                    changes.append({
+                        "path": path,
+                        "adds": max(0, int(change.get("adds") or 0)),
+                        "dels": max(0, int(change.get("dels") or 0)),
+                    })
+                if changes:
+                    self.items.append(("changes", agent_id, changes))
+            elif ptype == "subagent_start":
+                self.agent_seen = True
+                self.items.append((
+                    "agent_start",
+                    str(payload.get("agentId") or ""),
+                    str(payload.get("prompt") or ""),
+                    str(payload.get("displayName") or ""),
+                    str(payload.get("parentAgentId") or ""),
+                    str(payload.get("agentType") or ""),
+                ))
+            elif ptype == "subagent_finish":
+                self.items.append(("agent_finish", str(payload.get("agentId") or ""), str(payload.get("status") or "completed")))
+        if events:
+            self.last_event_ms = now_ms
+
+    def build_parts(self, now_ms):
+        main_parts = []
+        agents = {}
+        spawn_records = []
+        path_owner = {}
+        last_sub_agent = ""
+
+        def is_main(agent_id):
+            return not agent_id or agent_id == "main-agent"
+
+        for item in self.items:
+            kind = item[0]
+            if kind == "agent_start":
+                agent_id, prompt, display_name, parent_id, agent_type = item[1], item[2], item[3], item[4], item[5]
+                if not agent_id:
+                    continue
+                agent = agents.get(agent_id)
+                if agent is None:
+                    agent = {
+                        "id": agent_id,
+                        "name": cloud_subagent_name(prompt, display_name, agent_id),
+                        "displayName": display_name,
+                        "prompt": prompt,
+                        "parent": parent_id,
+                        "agentType": agent_type,
+                        "status": "running",
+                        "blocks": [],
+                    }
+                    agents[agent_id] = agent
+                    linked = None
+                    for record in spawn_records:
+                        if prompt and prompt in record["remaining"]:
+                            record["remaining"].remove(prompt)
+                            linked = record
+                            break
+                    if linked is None:
+                        for record in reversed(spawn_records):
+                            if not record["agents"]:
+                                linked = record
+                                break
+                    if linked is not None:
+                        linked["agents"].append(agent)
+                elif prompt:
+                    agent["prompt"] = prompt
+                last_sub_agent = agent_id
+            elif kind == "agent_finish":
+                agent = agents.get(item[1])
+                if agent is not None:
+                    agent["status"] = str(item[2] or "completed").lower()
+            elif kind == "text":
+                agent_id, text = item[1], item[2]
+                if is_main(agent_id) or agent_id not in agents:
+                    main_parts.append({"kind": "text", "text": text})
+                else:
+                    agents[agent_id]["blocks"].append({"kind": "text", "text": text})
+                    last_sub_agent = agent_id
+            elif kind == "tool":
+                agent_id, tool_name, tool_input = item[1], item[2], item[3]
+                part = {"kind": "tool", "toolName": tool_name, "input": tool_input}
+                owner = "main" if is_main(agent_id) or agent_id not in agents else agent_id
+                path = str(tool_input.get("path") or "").strip()
+                if path and tool_name in ("write_file", "str_replace", "edit_file"):
+                    path_owner[path] = owner
+                if owner == "main":
+                    if tool_name == "spawn_agents":
+                        prompts = []
+                        for entry in tool_input.get("agents") or []:
+                            if isinstance(entry, dict) and entry.get("prompt"):
+                                prompts.append(str(entry.get("prompt")))
+                        record = {"part": part, "remaining": list(prompts), "agents": []}
+                        spawn_records.append(record)
+                        main_parts.append({"__spawn__": record})
+                    else:
+                        main_parts.append(part)
+                else:
+                    agents[owner]["blocks"].append(part)
+                    last_sub_agent = owner
+            elif kind == "changes":
+                agent_id, changes = item[1], item[2]
+                owner = None
+                if agent_id in agents:
+                    owner = agent_id
+                elif is_main(agent_id):
+                    owner = "main"
+                else:
+                    for change in changes:
+                        candidate = path_owner.get(change["path"])
+                        if candidate:
+                            owner = candidate
+                            break
+                    if owner is None:
+                        owner = last_sub_agent or "main"
+                part = {"kind": "changes", "files": changes}
+                if owner in agents:
+                    agents[owner]["blocks"].append(part)
+                    last_sub_agent = owner
+                else:
+                    main_parts.append(part)
+
+        parts = []
+        placed = set()
+        for entry in main_parts:
+            if isinstance(entry, dict) and "__spawn__" in entry:
+                record = entry["__spawn__"]
+                parts.append(record["part"])
+                for agent in record["agents"]:
+                    parts.append(self._agent_part(agent))
+                    placed.add(agent["id"])
+                continue
+            parts.append(entry)
+        for agent in agents.values():
+            if agent["id"] in placed:
+                continue
+            parts.append(self._agent_part(agent))
+        return parts
+
+    @staticmethod
+    def _agent_part(agent):
+        return {
+            "kind": "agent",
+            "id": agent["id"],
+            "name": agent["name"],
+            "displayName": agent.get("displayName") or "Subagent",
+            "prompt": agent.get("prompt") or "",
+            "status": agent.get("status") or "running",
+            "blocks": agent.get("blocks") or [],
+        }
+
+    def to_session(self, now_ms, threads):
+        live = self.status in CLOUD_ACTIVE_STATUSES
+        parts = self.build_parts(now_ms)
+        meta = dict(threads.get(self.chat_id, {}))
+        if self.title:
+            meta["title"] = self.title
+        if self.model:
+            meta["model"] = self.model
+        item = {
+            "id": self.run_id,
+            "status": self.status,
+            "createdAt": iso_ms(self.started_ms),
+            "finishedAt": iso_ms(self.finished_ms) if self.finished_ms else None,
+            "promptPreview": self.prompt_preview or short(self.prompt, 200),
+            "model": self.model,
+        }
+        run = {
+            "prompt": self.prompt or self.prompt_preview or self.title,
+            "status": self.status,
+            "startedAt": self.started_ms,
+            "finishedAt": self.finished_ms if not live else 0,
+            "error": self.error or None,
+            "parts": parts,
+        }
+        saved = self.last_event_ms if live else (self.finished_ms or self.last_event_ms)
+        return {
+            "threadId": self.chat_id,
+            "runId": self.run_id,
+            "item": item,
+            "run": run,
+            "savedAt": saved,
+            "finishedAt": self.finished_ms,
+            "live": live,
+            "meta": meta,
+        }
+
+
+class CloudTracker:
+    def __init__(self, client, active_stale_ms, done_hold_ms, thread_filter=None):
+        self.client = client
+        self.active_stale_ms = active_stale_ms
+        self.done_hold_ms = done_hold_ms
+        self.thread_filter = thread_filter
+        self.runs = {}
+        self._chats = []
+        self._chats_at = 0
+        self._last_error = ""
+        self.info = ""
+
+    @staticmethod
+    def _on_device(chat, bindings):
+        device = chat.get("deviceExecution")
+        if not isinstance(device, dict):
+            return False
+        for key in ("bindingId", "sessionId"):
+            value = str(device.get(key) or "").strip().lower()
+            if value and value in bindings:
+                return True
+        return False
+
+    def _poll(self, state, now_ms):
+        try:
+            after = state.last_event_id if state.loaded else "0"
+            pages = 0
+            status = state.status
+            error = ""
+            total_new = 0
+            while pages < 25:
+                data = self.client.request(f"/api/v1/cloud/runs/{state.run_id}?after={after}", timeout=5.0)
+                pages += 1
+                events = data.get("events") if isinstance(data.get("events"), list) else []
+                polled_status = str(data.get("status") or "").lower()
+                if polled_status:
+                    status = polled_status
+                error = data.get("error") or error
+                if events:
+                    state.apply_events(events, now_ms)
+                    last_id = events[-1].get("id")
+                    if last_id is not None:
+                        after = str(last_id)
+                        state.last_event_id = after
+                    total_new += len(events)
+                state.loaded = True
+                if len(events) < 500:
+                    break
+            state.status = status
+            if error:
+                state.error = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)[:200]
+            if status in CLOUD_TERMINAL_STATUSES and not state.finished_ms:
+                state.finished_ms = now_ms
+            if total_new:
+                state.last_event_ms = now_ms
+            state.last_error = ""
+        except Exception as err:
+            state.last_error = str(err)[:100]
+
+    def collect(self, now_ms, threads):
+        sessions = []
+        bindings = self.client.local_bindings()
+        if bindings is None:
+            self.info = "cloud: geen Freebuff-state"
+            return sessions
+        if not bindings:
+            self.info = "cloud: geen apparaatbindingen"
+            return sessions
+        now_ms = int(now_ms)
+        if not self._chats or now_ms - self._chats_at >= 4000:
+            try:
+                self._chats = self.client.list_chats(limit=100)
+                self._chats_at = now_ms
+                self._last_error = ""
+            except Exception as err:
+                self._last_error = str(err)[:90]
+        chats = self._chats
+        seen_active = set()
+        for chat in chats:
+            if not isinstance(chat, dict) or chat.get("buffy") is True:
+                continue
+            chat_id = str(chat.get("id") or "")
+            if not chat_id:
+                continue
+            if self.thread_filter and chat_id != self.thread_filter:
+                continue
+            if not self._on_device(chat, bindings):
+                continue
+            latest = chat.get("latestRun") if isinstance(chat.get("latestRun"), dict) else {}
+            run_id = str(latest.get("id") or "")
+            if not run_id:
+                continue
+            status = str(latest.get("status") or "").lower()
+            state = self.runs.get(run_id)
+            if status in CLOUD_ACTIVE_STATUSES:
+                if state is None:
+                    state = CloudRunState(chat, run_id, now_ms)
+                    self.runs[run_id] = state
+                else:
+                    state.update_chat(chat, now_ms)
+                seen_active.add(run_id)
+                self._poll(state, now_ms)
+            elif status in CLOUD_TERMINAL_STATUSES:
+                if state is None:
+                    finished = parse_iso_ms(latest.get("finishedAt")) or parse_iso_ms(chat.get("updatedAt")) or 0
+                    if not finished or now_ms - finished > self.done_hold_ms:
+                        continue
+                    state = CloudRunState(chat, run_id, now_ms)
+                    state.status = status
+                    state.finished_ms = finished
+                    self.runs[run_id] = state
+                else:
+                    state.update_chat(chat, now_ms)
+                    if state.status not in CLOUD_TERMINAL_STATUSES:
+                        state.status = status
+                    if not state.finished_ms:
+                        state.finished_ms = parse_iso_ms(latest.get("finishedAt")) or now_ms
+                    if state.loaded and now_ms - state.finished_ms > self.done_hold_ms:
+                        self.runs.pop(run_id, None)
+                        continue
+                self._poll(state, now_ms)
+        for run_id, state in list(self.runs.items()):
+            if run_id in seen_active:
+                continue
+            if self.thread_filter and state.chat_id != self.thread_filter:
+                continue
+            if state.status in CLOUD_ACTIVE_STATUSES:
+                self._poll(state, now_ms)
+            elif state.status in CLOUD_TERMINAL_STATUSES and not state.loaded:
+                self._poll(state, now_ms)
+
+        cloud_count = 0
+        for run_id, state in list(self.runs.items()):
+            live = state.status in CLOUD_ACTIVE_STATUSES
+            if live:
+                if now_ms - state.last_event_ms > self.active_stale_ms:
+                    state.stale = True
+                    continue
+                state.stale = False
+            else:
+                if state.finished_ms and now_ms - state.finished_ms > self.done_hold_ms and state.loaded:
+                    self.runs.pop(run_id, None)
+                    continue
+                if not state.finished_ms:
+                    state.finished_ms = now_ms
+            if not state.loaded or not state.agent_seen:
+                continue
+            sessions.append(state.to_session(now_ms, threads))
+            cloud_count += 1
+        note = f"cloud: {len(chats)} chats, {cloud_count} sessies"
+        if self._last_error:
+            note = f"cloud fout: {self._last_error}; {note}"
+        self.info = note
+        return sessions
+
+
+# ---------------------------------------------------------------------------
 # Swarm state builder
 # ---------------------------------------------------------------------------
 
@@ -442,6 +1146,17 @@ def is_system_prompt(prompt) -> bool:
 
 def run_sort_time(item) -> int:
     return parse_iso_ms(item.get("createdAt")) or parse_iso_ms(item.get("finishedAt"))
+
+
+def run_has_agents(run) -> bool:
+    for part in (run or {}).get("parts") or []:
+        if not isinstance(part, dict):
+            continue
+        if part.get("kind") == "agent":
+            return True
+        if part.get("kind") == "tool" and part.get("toolName") == "spawn_agents":
+            return True
+    return False
 
 
 def map_task_status(status) -> str:
@@ -504,7 +1219,10 @@ def collect_files_from_parts(parts, prefix_tools=True):
                     continue
                 added = 0
                 removed = 0
-                if tool == "write_file":
+                if "_added" in tool_input or "_removed" in tool_input:
+                    added = max(0, int(tool_input.get("_added") or 0))
+                    removed = max(0, int(tool_input.get("_removed") or 0))
+                elif tool == "write_file":
                     content = tool_input.get("content")
                     if isinstance(content, str):
                         added = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
@@ -1230,6 +1948,8 @@ def run_watchdog(args, stop_path: Path) -> int:
         child_args += ["--thread", str(args.thread)]
     if args.device:
         child_args += ["--device", str(args.device)]
+    if args.no_cloud:
+        child_args.append("--no-cloud")
     log(f"Watchdog gestart. Herstart bij stoppen of crash (basisvertraging {base_delay:g}s).")
     try:
         while not stop_path.exists():
@@ -1283,9 +2003,27 @@ def run_watchdog(args, stop_path: Path) -> int:
     return 0
 
 
-def build_snapshot(args, seen):
+def cloud_enabled(args) -> bool:
+    if args.no_cloud:
+        return False
+    if args.idb_dir or args.blob_dir:
+        return False
+    try:
+        if Path(args.projects_dir).resolve() != DEFAULT_PROJECTS_DIR.resolve():
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def build_snapshot(args, seen, cloud_client=None, cloud_tracker=None):
     now_ms = int(time.time() * 1000)
     threads = read_threads(Path(args.projects_dir))
+    active_stale_ms = int(args.active_stale * 1000)
+    done_hold_ms = int(args.done_hold * 1000)
+    local_sessions = []
+    info_parts = []
+    ldb_dir = None
     if args.idb_dir:
         ldb_dir = Path(args.idb_dir)
         blob_dir = Path(args.blob_dir) if args.blob_dir else None
@@ -1294,27 +2032,43 @@ def build_snapshot(args, seen):
             blob_dir = guessed if guessed.exists() else None
     else:
         ldb_dir, blob_dir = discover_idb()
-    if not ldb_dir or not Path(ldb_dir).is_dir():
-        return {"state": None, "sessions": 0, "info": "geen Freebuff IndexedDB gevonden"}
-    cache = IndexedDbCache(Path(ldb_dir), blob_dir)
-    active_stale_ms = int(args.active_stale * 1000)
-    done_hold_ms = int(args.done_hold * 1000)
-    runs_lists, run_records = cache.read_chat_cache(
-        thread_filter=args.thread,
-        candidate_window_ms=max(30 * 60 * 1000, active_stale_ms * 2, done_hold_ms),
-        now_ms=now_ms,
-        active_stale_ms=active_stale_ms,
-        done_hold_ms=done_hold_ms,
-    )
-    sessions = collect_sessions(
-        runs_lists, run_records, threads, now_ms,
-        active_stale_ms=active_stale_ms,
-        done_hold_ms=done_hold_ms,
-        thread_filter=args.thread,
-    )
+    if ldb_dir and Path(ldb_dir).is_dir():
+        cache = IndexedDbCache(Path(ldb_dir), blob_dir)
+        runs_lists, run_records = cache.read_chat_cache(
+            thread_filter=args.thread,
+            candidate_window_ms=max(30 * 60 * 1000, active_stale_ms * 2, done_hold_ms),
+            now_ms=now_ms,
+            active_stale_ms=active_stale_ms,
+            done_hold_ms=done_hold_ms,
+        )
+        local_sessions = collect_sessions(
+            runs_lists, run_records, threads, now_ms,
+            active_stale_ms=active_stale_ms,
+            done_hold_ms=done_hold_ms,
+            thread_filter=args.thread,
+        )
+        local_sessions = [s for s in local_sessions if run_has_agents(s.get("run"))]
+        if cloud_client is not None and local_sessions:
+            local_sessions = [s for s in local_sessions if not cloud_client.is_buffy_chat(s["threadId"])]
+        info_parts.append(f"{len(runs_lists)} chats, {len(run_records)} runs, {len(local_sessions)} lokaal")
+    else:
+        info_parts.append("geen IndexedDB")
+    cloud_sessions = []
+    if not args.no_cloud and cloud_tracker is not None:
+        try:
+            cloud_sessions = cloud_tracker.collect(now_ms, threads)
+        except Exception as error:
+            cloud_tracker.info = f"cloud fout: {type(error).__name__}: {short(str(error), 80)}"
+        if cloud_tracker.info:
+            info_parts.append(cloud_tracker.info)
+    cloud_thread_ids = {s["threadId"] for s in cloud_sessions}
+    sessions = [s for s in local_sessions if s["threadId"] not in cloud_thread_ids] + cloud_sessions
+    if args.thread:
+        sessions = [s for s in sessions if s["threadId"] == args.thread]
+    sessions.sort(key=lambda s: max(s["savedAt"] or 0, s["finishedAt"] or 0, as_ms(s["run"].get("startedAt"))), reverse=True)
     state = build_state(sessions, threads, now_ms, seen)
-    info = f"{len(runs_lists)} chats, {len(run_records)} runs, {len(sessions)} actieve sessies"
-    return {"state": state, "sessions": len(sessions), "info": info, "ldb_dir": str(ldb_dir)}
+    info = "; ".join(info_parts) + f"; {len(sessions)} actieve sessies"
+    return {"state": state, "sessions": len(sessions), "info": info, "ldb_dir": str(ldb_dir) if ldb_dir else ""}
 
 
 def main():
@@ -1338,6 +2092,7 @@ def main():
     parser.add_argument("--done-hold", type=float, default=90.0, help="Seconden dat een afgeronde sessie als klaar zichtbaar blijft.")
     parser.add_argument("--lock-file", default=str(DEFAULT_LOCK_FILE), help="Lockbestand tegen dubbele daemons.")
     parser.add_argument("--device", default=None, help="Apparaat-id voor de gedeelde Worker (standaard hostnaam of config device).")
+    parser.add_argument("--no-cloud", action="store_true", help="Alleen lokale SQLite/IndexedDB lezen, niet de Freebuff cloud-API.")
     parser.add_argument("--watchdog", action="store_true", help="Start de brug als kindproces en herstart bij stoppen of crash.")
     parser.add_argument("--watchdog-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stop-file", default=str(DEFAULT_STOP_FILE), help="Stopbestand voor de watchdog.")
@@ -1350,6 +2105,16 @@ def main():
     state_path = Path(args.state)
     seen = {}
     lock_handle = None
+    cloud_client = None
+    cloud_tracker = None
+    if cloud_enabled(args):
+        cloud_client = FreebuffCloud()
+        cloud_tracker = CloudTracker(
+            cloud_client,
+            active_stale_ms=int(args.active_stale * 1000),
+            done_hold_ms=int(args.done_hold * 1000),
+            thread_filter=args.thread,
+        )
 
     if not args.once:
         lock_handle = acquire_single_instance_lock(Path(args.lock_file))
@@ -1364,7 +2129,7 @@ def main():
 
     def one_pass():
         nonlocal last_published_fp, last_logged, last_published_state
-        result = build_snapshot(args, seen)
+        result = build_snapshot(args, seen, cloud_client, cloud_tracker)
         state = result["state"]
         info = result["info"]
         if info != last_logged:
