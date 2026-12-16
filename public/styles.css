@@ -630,6 +630,7 @@ h2 { font-size: var(--text-lg); }
 .legend-line.dashed { background: repeating-linear-gradient(90deg, var(--color-accent) 0 4px, transparent 4px 8px); }
 .legend-line.wait { background: repeating-linear-gradient(90deg, var(--color-warn) 0 4px, transparent 4px 8px); }
 .graph-list { display: none; }
+.graph-hint { display: none; color: var(--color-muted); font-size: var(--text-xs); line-height: 1.5; }
 
 .notice { color: var(--color-muted); padding-block: var(--space-lg); }
 .banner {
@@ -781,9 +782,10 @@ h2 { font-size: var(--text-lg); }
   .member-row-meta { grid-column: 2; justify-items: start; grid-auto-flow: column; gap: var(--space-xs); }
 }
 @media (max-width: 46rem) {
-  .graph-canvas { display: none; }
+  .graph-stage { overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; padding-bottom: var(--space-2xs); }
+  .graph-canvas { min-width: 640px; }
+  .graph-hint { display: block; }
   .graph-list { display: grid; }
-  .graph-legend { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

@@ -7,7 +7,7 @@ Live donkere webpagina voor een lopende Freebuff-swarm. De skill `agent-fleet` h
 - **Overview:** doel, voortgang, uitklapbare werkstromen met taken en eigenaren, het team met pixel-avatars en de beslissingen.
 - **Board:** vier kolommen met zoekveld; kaarten tonen eigenaar, werkstroom en notitie.
 - **Members:** lijst met de orchestrator en het team; klik op een lid voor de detailweergave met gewerkte tijd, gewijzigde bestanden (+added/-removed), berichten met @mentions en taken. Op smalle schermen vervangt de detailweergave de lijst.
-- **Graph:** honeycomb met de orchestrator in het midden en de werkstromen eromheen; agenten staan in hun hex. Klik op een agent voor de detailweergave, klik op een hex voor het board.
+- **Graph:** honeycomb met de orchestrator in het midden en de werkstromen eromheen; agenten staan in hun hex. Klik op een agent voor de detailweergave, klik op een hex voor het board. De honingraat staat op elke breedte, ook op de telefoon; op smalle schermen is hij horizontaal te verschuiven en staat de lijst met werkstromen eronder.
 - **Deel kaart:** de knop `Deel kaart` opent een modal met de kaart van de gekozen run (1080×1350 PNG), **Download PNG**, **Deellink maken** en de lijst **Eerder gedeeld** met intrekken.
 - **Apparaten:** de knop `Apparaten` toont de gekoppelde apparaten, maakt koppelcodes voor telefoon en laptop en biedt **Uitloggen**.
 - Elke agent krijgt een procedureel pixel-avatar (deterministisch uit het agent-id) met eigen kleur en zachte gloed. Achtergrond: three.js-deeltjesveld. Overgangen: anime.js plus CSS. `prefers-reduced-motion` zet alle loops en overgangen uit.
@@ -130,7 +130,7 @@ De site heeft een webmanifest (`/manifest.webmanifest`), icons van 192 en 512 px
 - **Android (Chrome):** open `https://swarm.tovie.it.com`, tik op het menu (⋮) en kies **App installeren** of **Toevoegen aan startscherm**. De app opent daarna zonder browserbalk op het vaste adres.
 - **Desktop (Chrome/Edge):** open `https://swarm.tovie.it.com`, klik op het installatie-icoon in de adresbalk (of menu → **App installeren**).
 - **iPhone (Safari, optioneel):** open de site, tik op **Deel** en kies **Zet op beginscherm**.
-- Bij een wijziging aan de app-shell: verhoog `CACHE` in `public/sw.js` (nu `swarm-view-v2`) en deploy opnieuw.
+- Bij een wijziging aan de app-shell: verhoog `CACHE` in `public/sw.js` (nu `swarm-view-v3`) en de `?v=`-versie in `index.html` en `sw.js` (nu `5`), en deploy opnieuw.
 
 ### Test met een nagebootste sessie
 

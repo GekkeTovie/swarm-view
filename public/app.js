@@ -1144,8 +1144,9 @@
       return li;
     };
     legend.append(legendItem('', 'Klaar'), legendItem('dashed', 'Lopend'), legendItem('wait', 'Wacht'));
+    const hint = el('p', 'graph-hint', 'Veeg opzij om de hele honingraat te zien.');
     const list = el('ul', 'graph-list');
-    wrap.append(head, stage, legend, list);
+    wrap.append(head, stage, hint, legend, list);
     ui.graph = { svg, count, list, layoutSig: '', threadEls: new Map(), linkEls: new Map() };
     return wrap;
   }
