@@ -295,8 +295,12 @@
       if ($('swarm-updated').textContent !== updated) $('swarm-updated').textContent = updated;
       if (boardCount.textContent !== String(state.tasks.length)) boardCount.textContent = String(state.tasks.length);
       if (memberCount.textContent !== String(state.members.length)) memberCount.textContent = String(state.members.length);
+      if ($('share-open')) $('share-open').disabled = false;
+      if ($('devices-open')) $('devices-open').disabled = false;
       return;
     }
+    if ($('share-open')) $('share-open').disabled = true;
+    if ($('devices-open')) $('devices-open').disabled = true;
     document.title = 'Swarm view';
     title.textContent = 'Swarm view';
     chip.last = mode;
@@ -1473,6 +1477,778 @@
     }
   }
 
+  /* ---------- Share card (canvas PNG) and device pairing ---------- */
+
+  const CARD_W = 1080;
+  const CARD_H = 1350;
+  const CARD_STATUS = { working: 'Bezig', running: 'Bezig', done: 'Klaar', idle: 'Wacht', blocked: 'Geblokkeerd' };
+
+  function cardShortTitle(text) {
+    let value = String(text || '').replace(/[`*_#>\[\]]/g, '').replace(/\s+/g, ' ').trim();
+    for (const separator of [' - ', ' — ', ' – ', ' | ', ': ']) {
+      if (value.includes(separator)) {
+        value = value.split(separator)[0];
+        break;
+      }
+    }
+    const words = value.split(/\s+/).filter(Boolean).slice(0, 4);
+    let out = words.join(' ').replace(/^[.,;:!?\- ]+|[.,;:!?\- ]+$/g, '');
+    if (out.length > 34) out = `${out.slice(0, 33).trimEnd()}…`;
+    return out || 'Swarm run';
+  }
+
+  function normalizeCardUsage(value) {
+    if (!value || typeof value !== 'object') return null;
+    const out = {};
+    let any = false;
+    for (const field of ['inputTokens', 'outputTokens', 'cachedInputTokens', 'reasoningOutputTokens', 'totalTokens', 'costUsd']) {
+      const number = Number(value[field]);
+      if (Number.isFinite(number) && number >= 0) {
+        out[field] = number;
+        any = true;
+      }
+    }
+    if (!any || !Number.isFinite(out.totalTokens)) return null;
+    return out;
+  }
+
+  function shortAgentRole(role) {
+    const text = String(role || '').replace(/\s*·\s*[^·]+$/, '').trim();
+    if (/orchestrator/i.test(text)) return 'Orchestrator';
+    const match = text.match(/^Subagent,\s*(.+)$/i);
+    if (match) return match[1].trim();
+    return text || 'Agent';
+  }
+
+  function cardAgentsFromState() {
+    return (state.members || []).map((member) => ({
+      id: member.id,
+      name: member.name || member.id,
+      role: member.role || '',
+      status: memberStatus(member),
+      orchestrator: isOrch(member),
+    }));
+  }
+
+  function getShareRuns() {
+    if (!state) return [];
+    if (Array.isArray(state.runs) && state.runs.length) {
+      return state.runs.map((run, index) => ({
+        id: run.id || run.runId || `run-${index + 1}`,
+        title: run.title || state.title || 'Swarm run',
+        shortTitle: run.shortTitle || cardShortTitle(run.title || state.title),
+        status: run.status || state.status || 'live',
+        startedAt: run.startedAt || state.startedAt || '',
+        finishedAt: run.finishedAt || null,
+        usage: normalizeCardUsage(run.usage || run.tokens),
+        agents: Array.isArray(run.agents) && run.agents.length
+          ? run.agents.map((agent) => ({
+              id: agent.id || agent.name,
+              name: agent.name || agent.id || 'Agent',
+              role: agent.role || '',
+              status: agent.status || '',
+              orchestrator: !!agent.orchestrator || /orchestrator/i.test(String(agent.role || '')),
+            }))
+          : cardAgentsFromState(),
+      }));
+    }
+    return [{
+      id: state.runId || 'run',
+      title: state.title || 'Swarm run',
+      shortTitle: state.shortTitle || cardShortTitle(state.title),
+      status: state.status || 'live',
+      startedAt: state.startedAt || '',
+      finishedAt: state.finishedAt || null,
+      usage: normalizeCardUsage(state.usage || state.tokens),
+      agents: cardAgentsFromState(),
+    }];
+  }
+
+  function formatTokenNumber(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return '';
+    if (number >= 1e9) return `${(number / 1e9).toLocaleString('nl-NL', { maximumFractionDigits: 2 })} mld`;
+    return Math.round(number).toLocaleString('nl-NL');
+  }
+
+  function formatCardDate(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '';
+    return date.toLocaleString('nl-NL', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function roundRectPath(ctx, x, y, width, height, radius) {
+    const r = Math.min(radius, width / 2, height / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + width, y, x + width, y + height, r);
+    ctx.arcTo(x + width, y + height, x, y + height, r);
+    ctx.arcTo(x, y + height, x, y, r);
+    ctx.arcTo(x, y, x + width, y, r);
+    ctx.closePath();
+  }
+
+  function drawHexPath(ctx, cx, cy, radius) {
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const angle = (Math.PI / 180) * (-90 + i * 60);
+      const x = cx + radius * Math.cos(angle);
+      const y = cy + radius * Math.sin(angle);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  function drawCardAvatar(ctx, id, cx, cy, size) {
+    const rng = mulberry32(hashString(String(id || 'agent')));
+    const hue = Math.floor(rng() * 360);
+    const hue2 = (hue + 35 + Math.floor(rng() * 70)) % 360;
+    const base = `hsl(${hue} 78% 58%)`;
+    const dark = `hsl(${hue} 62% 34%)`;
+    const light = `hsl(${hue2} 88% 72%)`;
+    const eye = 'hsl(48 100% 88%)';
+    const cells = [];
+    for (let y = 0; y < 9; y++) {
+      for (let x = 0; x < 5; x++) {
+        const dx = x - 4;
+        const dy = y - 4;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        let on = rng() < 0.42;
+        if (dist > 4.2) on = false;
+        if (dist < 2.2) on = true;
+        if (!on) continue;
+        const r = rng();
+        const color = r < 0.28 ? dark : r < 0.52 ? light : base;
+        cells.push({ x, y, color });
+        if (x !== 4) cells.push({ x: 8 - x, y, color });
+      }
+    }
+    const eyeY = 3 + Math.floor(rng() * 2);
+    cells.push({ x: 2, y: eyeY, color: eye }, { x: 6, y: eyeY, color: eye });
+    cells.push({ x: 3, y: 6, color: dark }, { x: 4, y: 6, color: dark }, { x: 5, y: 6, color: dark });
+    ctx.save();
+    roundRectPath(ctx, cx - size / 2, cy - size / 2, size, size, size * 0.18);
+    ctx.fillStyle = 'rgba(255,255,255,0.05)';
+    ctx.fill();
+    ctx.strokeStyle = base;
+    ctx.lineWidth = Math.max(1.5, size * 0.035);
+    ctx.stroke();
+    const cell = (size * 0.82) / 9;
+    const ox = cx - cell * 4.5;
+    const oy = cy - cell * 4.5;
+    for (const item of cells) {
+      ctx.fillStyle = item.color;
+      ctx.fillRect(ox + item.x * cell, oy + item.y * cell, Math.ceil(cell), Math.ceil(cell));
+    }
+    ctx.restore();
+  }
+
+  function wrapCanvasText(ctx, text, maxWidth, maxLines) {
+    const words = String(text || '').split(/\s+/).filter(Boolean);
+    const lines = [];
+    let current = '';
+    for (const word of words) {
+      const next = current ? `${current} ${word}` : word;
+      if (ctx.measureText(next).width <= maxWidth) {
+        current = next;
+        continue;
+      }
+      if (current) lines.push(current);
+      current = word;
+      if (lines.length === maxLines) break;
+    }
+    if (current && lines.length < maxLines) lines.push(current);
+    if (lines.length === maxLines && words.join(' ').length > lines.join(' ').length) {
+      let last = lines[maxLines - 1];
+      while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) last = last.slice(0, -1);
+      lines[maxLines - 1] = `${last.replace(/…$/, '')}…`;
+    }
+    return lines.length ? lines : [''];
+  }
+
+  function fitCanvasTitle(ctx, text, maxWidth, maxLines) {
+    for (const size of [88, 80, 72, 64, 56]) {
+      ctx.font = `700 ${size}px "Segoe UI", system-ui, sans-serif`;
+      const lines = wrapCanvasText(ctx, text, maxWidth, maxLines);
+      if (lines.length <= maxLines && !lines[lines.length - 1].endsWith('…')) return { size, lines };
+    }
+    ctx.font = '700 56px "Segoe UI", system-ui, sans-serif';
+    return { size: 56, lines: wrapCanvasText(ctx, text, maxWidth, maxLines) };
+  }
+
+  function drawShareCard(canvas, data) {
+    canvas.width = CARD_W;
+    canvas.height = CARD_H;
+    const ctx = canvas.getContext('2d');
+    const W = CARD_W;
+    const H = CARD_H;
+    const bg = ctx.createLinearGradient(0, 0, W, H);
+    bg.addColorStop(0, '#0b0d0c');
+    bg.addColorStop(0.55, '#101712');
+    bg.addColorStop(1, '#0a0f0c');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+    const glow = ctx.createRadialGradient(180, 120, 0, 180, 120, 720);
+    glow.addColorStop(0, 'rgba(134,227,154,0.20)');
+    glow.addColorStop(1, 'rgba(134,227,154,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, W, H);
+    const glow2 = ctx.createRadialGradient(900, 1180, 0, 900, 1180, 520);
+    glow2.addColorStop(0, 'rgba(95,215,224,0.10)');
+    glow2.addColorStop(1, 'rgba(95,215,224,0)');
+    ctx.fillStyle = glow2;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(134,227,154,0.045)';
+    ctx.lineWidth = 1.5;
+    const patternR = 54;
+    const hstep = Math.sqrt(3) * patternR;
+    const vstep = 1.5 * patternR;
+    for (let row = -1; row < 18; row++) {
+      for (let col = -1; col < 14; col++) {
+        drawHexPath(ctx, col * hstep + (row % 2 ? hstep / 2 : 0), row * vstep, patternR);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    ctx.save();
+    roundRectPath(ctx, 28, 28, W - 56, H - 56, 34);
+    ctx.strokeStyle = 'rgba(134,227,154,0.22)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    ctx.fillStyle = '#86e39a';
+    ctx.beginPath();
+    ctx.arc(84, 86, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '700 20px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('SWARM RUN', 104, 87);
+    const statusDone = data.status === 'done';
+    const statusText = statusDone ? 'KLAAR' : 'LIVE';
+    const statusColor = statusDone ? '#5fd7e0' : '#86e39a';
+    ctx.font = '700 18px "Segoe UI", system-ui, sans-serif';
+    const statusWidth = ctx.measureText(statusText).width;
+    const pillW = statusWidth + 52;
+    const pillX = W - 72 - pillW;
+    const pillY = 64;
+    roundRectPath(ctx, pillX, pillY, pillW, 44, 22);
+    ctx.fillStyle = 'rgba(134,227,154,0.08)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(134,227,154,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = statusColor;
+    ctx.beginPath();
+    ctx.arc(pillX + 22, pillY + 22, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#dbe4dd';
+    ctx.textAlign = 'left';
+    ctx.fillText(statusText, pillX + 36, pillY + 23);
+    const dateText = formatCardDate(data.startedAt || data.finishedAt);
+    if (dateText) {
+      ctx.font = '500 18px "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = '#8fa096';
+      ctx.textAlign = 'right';
+      ctx.fillText(dateText, W - 72, 132);
+    }
+    ctx.restore();
+
+    const titleText = data.shortTitle || cardShortTitle(data.title);
+    const titleFit = fitCanvasTitle(ctx, titleText, W - 144, 2);
+    ctx.save();
+    ctx.font = `700 ${titleFit.size}px "Segoe UI", system-ui, sans-serif`;
+    ctx.fillStyle = '#f2f5f1';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    let titleY = 188;
+    for (const line of titleFit.lines) {
+      ctx.fillText(line, 72, titleY);
+      titleY += titleFit.size * 1.08;
+    }
+    ctx.restore();
+
+    const tokens = data.tokens;
+    const tokenLabelY = 392;
+    ctx.save();
+    ctx.font = '700 20px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = '#8fa096';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText('TOKENS USED', 72, tokenLabelY);
+    const total = tokens && Number.isFinite(Number(tokens.totalTokens)) ? Number(tokens.totalTokens) : null;
+    if (total !== null) {
+      const totalText = formatTokenNumber(total);
+      let fontSize = 104;
+      ctx.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
+      while (ctx.measureText(totalText).width > W - 144 && fontSize > 56) {
+        fontSize -= 6;
+        ctx.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
+      }
+      ctx.fillStyle = '#86e39a';
+      ctx.fillText(totalText, 72, tokenLabelY + 108);
+      const parts = [];
+      if (Number.isFinite(Number(tokens.inputTokens))) parts.push(`IN ${formatTokenNumber(tokens.inputTokens)}`);
+      if (Number.isFinite(Number(tokens.outputTokens))) parts.push(`OUT ${formatTokenNumber(tokens.outputTokens)}`);
+      if (Number.isFinite(Number(tokens.cachedInputTokens))) parts.push(`CACHED ${formatTokenNumber(tokens.cachedInputTokens)}`);
+      if (Number.isFinite(Number(tokens.reasoningOutputTokens))) parts.push(`REASONING ${formatTokenNumber(tokens.reasoningOutputTokens)}`);
+      ctx.font = '500 21px "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = '#b6c0b8';
+      ctx.fillText(parts.join('  ·  ') || 'Totaal uit de Freebuff-run', 72, tokenLabelY + 158);
+    } else {
+      ctx.fillStyle = '#8fa096';
+      ctx.font = '700 104px "Segoe UI", system-ui, sans-serif';
+      ctx.fillText('—', 72, tokenLabelY + 108);
+      ctx.font = '500 24px "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = '#b6c0b8';
+      ctx.fillText('Tokens niet beschikbaar in deze run', 72, tokenLabelY + 158);
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(134,227,154,0.16)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(72, 588);
+    ctx.lineTo(W - 72, 588);
+    ctx.stroke();
+    ctx.restore();
+
+    const agents = Array.isArray(data.agents) ? data.agents : [];
+    ctx.save();
+    ctx.font = '700 20px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = '#8fa096';
+    ctx.textAlign = 'left';
+    ctx.fillText('AGENTS', 72, 636);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#86e39a';
+    ctx.fillText(`${agents.length} ${agents.length === 1 ? 'AGENT' : 'AGENTS'}`, W - 72, 636);
+    ctx.restore();
+
+    const centerAgent = agents.find((agent) => agent.orchestrator) || null;
+    const center = centerAgent || { id: 'swarm', name: 'Swarm', role: 'Orchestrator', status: data.status === 'done' ? 'done' : 'working', orchestrator: true };
+    const subsAll = agents.filter((agent) => agent !== centerAgent && !agent.orchestrator);
+    const subs = subsAll.slice(0, 12);
+    const extra = subsAll.length - subs.length;
+    const CX = W / 2;
+    const CY = 960;
+    const R_CENTER = 68;
+    const R_SUB = 68;
+    const D1 = Math.sqrt(3) * R_SUB + 4;
+    const D2 = D1 * 2;
+    const ring1 = [-90, -30, 30, 90, 150, 210];
+    const ring2 = [-90, -60, -30, 0, 30, 60, 90, 120, 150, 180, 210, 240];
+    const positions = subs.map((agent, index) => {
+      const angle = index < 6 ? ring1[index] : ring2[index - 6];
+      const dist = index < 6 ? D1 : D2;
+      const rad = (angle * Math.PI) / 180;
+      return { agent, x: CX + Math.cos(rad) * dist, y: CY + Math.sin(rad) * dist };
+    });
+    ctx.save();
+    ctx.strokeStyle = 'rgba(134,227,154,0.18)';
+    ctx.lineWidth = 2;
+    for (const position of positions) {
+      ctx.beginPath();
+      ctx.moveTo(CX, CY);
+      ctx.lineTo(position.x, position.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    const agentStatusColor = (status) => {
+      const key = String(status || '').toLowerCase();
+      if (key === 'working' || key === 'running') return '#86e39a';
+      if (key === 'done') return '#5fd7e0';
+      if (key === 'blocked') return '#f0c674';
+      return '#8a938c';
+    };
+    const agentStatusLabel = (status) => {
+      const key = String(status || '').toLowerCase();
+      if (key === 'working' || key === 'running') return 'Bezig';
+      if (key === 'done') return 'Klaar';
+      if (key === 'blocked') return 'Geblokkeerd';
+      return 'Wacht';
+    };
+    const drawAgentHex = (agent, x, y, radius, isCenter) => {
+      const color = agentStatusColor(agent.status);
+      const working = /working|running/i.test(String(agent.status || ''));
+      ctx.save();
+      if (working) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 22;
+      }
+      drawHexPath(ctx, x, y, radius);
+      ctx.fillStyle = isCenter ? '#121c16' : '#101712';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = isCenter ? 3.5 : 3;
+      ctx.stroke();
+      ctx.restore();
+      drawCardAvatar(ctx, agent.id || agent.name, x, y - (isCenter ? 22 : 16), isCenter ? 44 : 34);
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      const name = truncate(agent.name || agent.id || 'Agent', isCenter ? 14 : 11);
+      ctx.font = `700 ${isCenter ? 20 : 16}px "Segoe UI", system-ui, sans-serif`;
+      ctx.fillStyle = '#f2f5f1';
+      ctx.fillText(name, x, y + (isCenter ? 24 : 18));
+      const role = truncate(shortAgentRole(agent.role), isCenter ? 18 : 14);
+      ctx.font = `500 ${isCenter ? 13 : 11}px "Segoe UI", system-ui, sans-serif`;
+      ctx.fillStyle = '#a9b3ab';
+      ctx.fillText(role, x, y + (isCenter ? 42 : 34));
+      const label = agentStatusLabel(agent.status);
+      ctx.font = `600 ${isCenter ? 12 : 11}px "Segoe UI", system-ui, sans-serif`;
+      const labelWidth = ctx.measureText(label).width;
+      const sy = y + (isCenter ? 58 : 50);
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x - labelWidth / 2 - 10, sy - 4, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#c9d3cb';
+      ctx.fillText(label, x + 4, sy);
+      ctx.restore();
+    };
+    for (const position of positions) drawAgentHex(position.agent, position.x, position.y, R_SUB, false);
+    drawAgentHex(center, CX, CY, R_CENTER, true);
+    if (extra > 0) {
+      ctx.save();
+      ctx.font = '600 16px "Segoe UI", system-ui, sans-serif';
+      ctx.fillStyle = '#8fa096';
+      ctx.textAlign = 'right';
+      ctx.fillText(`+${extra} meer`, W - 72, 1260);
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(134,227,154,0.14)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(72, 1296);
+    ctx.lineTo(W - 72, 1296);
+    ctx.stroke();
+    ctx.font = '600 18px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = '#8fa096';
+    ctx.textAlign = 'left';
+    ctx.fillText('swarm.tovie.it.com', 72, 1324);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#6f7d73';
+    ctx.fillText(data.runId ? `RUN ${String(data.runId).slice(0, 8).toUpperCase()}` : 'FREEBUFF SWARM', W - 72, 1324);
+    ctx.restore();
+  }
+
+  function shareDataForRun(run) {
+    const tokens = normalizeCardUsage(run.usage);
+    const agents = (run.agents || []).map((agent) => ({
+      name: agent.name || agent.id || 'Agent',
+      role: shortAgentRole(agent.role),
+      status: agent.status || '',
+      orchestrator: !!agent.orchestrator || /orchestrator/i.test(String(agent.role || '')),
+    }));
+    return {
+      runId: run.id || '',
+      title: run.title || 'Swarm run',
+      shortTitle: run.shortTitle || cardShortTitle(run.title),
+      status: run.status === 'done' ? 'done' : 'live',
+      startedAt: run.startedAt || '',
+      finishedAt: run.finishedAt || '',
+      tokens,
+      agents,
+    };
+  }
+
+  function currentShareRun() {
+    const runs = getShareRuns();
+    const selected = $('share-run') ? $('share-run').value : '';
+    return runs.find((run) => run.id === selected) || runs[0] || null;
+  }
+
+  function setShareStatus(text, kind) {
+    const node = $('share-status');
+    if (!node) return;
+    node.textContent = text || '';
+    node.className = `share-status${kind ? ` ${kind}` : ''}`;
+  }
+
+  function refreshSharePreview() {
+    if (!state) return;
+    const run = currentShareRun();
+    if (!run) return;
+    const data = shareDataForRun(run);
+    drawShareCard($('share-canvas'), data);
+    const tokenText = data.tokens && Number.isFinite(Number(data.tokens.totalTokens))
+      ? `${formatTokenNumber(data.tokens.totalTokens)} tokens`
+      : 'tokens niet beschikbaar';
+    $('share-meta').textContent = `${data.title} · ${tokenText} · ${data.agents.length} agents`;
+  }
+
+  function openShareDialog() {
+    if (!state) return;
+    const runs = getShareRuns();
+    const select = $('share-run');
+    select.replaceChildren();
+    for (const run of runs) {
+      const option = document.createElement('option');
+      option.value = run.id;
+      option.textContent = `${run.shortTitle || cardShortTitle(run.title)}${run.status === 'done' ? ' (klaar)' : ' (live)'}`;
+      select.append(option);
+    }
+    select.value = runs[0] ? runs[0].id : '';
+    $('share-link-box').hidden = true;
+    setShareStatus('');
+    refreshSharePreview();
+    const dialog = $('share-dialog');
+    if (dialog && typeof dialog.showModal === 'function') dialog.showModal();
+    else if (dialog) dialog.setAttribute('open', '');
+    loadShares();
+  }
+
+  function downloadShareCard() {
+    const run = currentShareRun();
+    if (!run) return;
+    const data = shareDataForRun(run);
+    const slug = (data.shortTitle || 'run').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'run';
+    $('share-canvas').toBlob((blob) => {
+      if (!blob) {
+        setShareStatus('Download mislukt.', 'err');
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `swarm-${slug}.png`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setShareStatus('PNG gedownload.', 'ok');
+    }, 'image/png');
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const value = String(reader.result || '');
+        resolve(value.includes(',') ? value.split(',')[1] : value);
+      };
+      reader.onerror = () => reject(reader.error || new Error('lezen mislukt'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function createShareLink() {
+    const run = currentShareRun();
+    if (!run) return;
+    const data = shareDataForRun(run);
+    const button = $('share-create');
+    button.disabled = true;
+    setShareStatus('Deellink maken...');
+    try {
+      const blob = await new Promise((resolve) => $('share-canvas').toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('geen PNG');
+      const pngBase64 = await blobToBase64(blob);
+      const res = await fetch('/api/share', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...data, pngBase64 }),
+      });
+      if (res.status === 401) {
+        location.href = '/pair';
+        return;
+      }
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+      $('share-link').value = body.url;
+      $('share-link-box').hidden = false;
+      setShareStatus('Deellink is openbaar. Alleen deze kaart is zichtbaar.', 'ok');
+      await loadShares();
+    } catch (error) {
+      setShareStatus(`Deellink maken mislukt: ${error.message}`, 'err');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function loadShares() {
+    const list = $('share-list');
+    if (!list) return;
+    try {
+      const res = await fetch('/api/shares', { cache: 'no-store' });
+      if (res.status === 401) {
+        location.href = '/pair';
+        return;
+      }
+      if (!res.ok) throw new Error('HTTP');
+      const data = await res.json();
+      const shares = Array.isArray(data.shares) ? data.shares : [];
+      list.replaceChildren();
+      if (!shares.length) {
+        list.append(el('li', 'share-list-empty', 'Nog geen kaarten gedeeld.'));
+        return;
+      }
+      for (const share of shares) {
+        const li = el('li');
+        const link = el('a', '', share.shortTitle || share.title || 'Swarm kaart');
+        link.href = share.url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        const remove = el('button', 'icon-btn', '×');
+        remove.type = 'button';
+        remove.title = 'Deellink intrekken';
+        remove.setAttribute('aria-label', 'Deellink intrekken');
+        remove.addEventListener('click', () => revokeShare(share.id));
+        li.append(link, remove);
+        list.append(li);
+      }
+    } catch {
+      list.replaceChildren(el('li', 'share-list-empty', 'Eerder gedeelde kaarten niet geladen.'));
+    }
+  }
+
+  async function revokeShare(id) {
+    if (!window.confirm('Deellink intrekken? De kaart is daarna niet meer openbaar.')) return;
+    try {
+      const res = await fetch(`/api/share/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (res.status === 401) {
+        location.href = '/pair';
+        return;
+      }
+      if (!res.ok) throw new Error('HTTP');
+      await loadShares();
+      setShareStatus('Deellink ingetrokken.', 'ok');
+    } catch {
+      setShareStatus('Intrekken mislukt.', 'err');
+    }
+  }
+
+  async function copyInput(inputId, buttonId) {
+    const input = $(inputId);
+    const button = $(buttonId);
+    if (!input) return;
+    const oldText = button ? button.textContent : '';
+    const mark = () => {
+      if (!button) return;
+      button.textContent = 'Gekopieerd';
+      setTimeout(() => { button.textContent = oldText; }, 1500);
+    };
+    try {
+      await navigator.clipboard.writeText(input.value);
+      mark();
+    } catch {
+      input.select();
+      try {
+        document.execCommand('copy');
+        mark();
+      } catch {
+        if (button) button.textContent = 'Kopieer';
+      }
+    }
+  }
+
+  async function loadDevices() {
+    const list = $('device-list');
+    if (!list) return;
+    try {
+      const res = await fetch('/api/auth/devices', { cache: 'no-store' });
+      if (res.status === 401) {
+        location.href = '/pair';
+        return;
+      }
+      if (!res.ok) throw new Error('HTTP');
+      const data = await res.json();
+      const devices = Array.isArray(data.devices) ? data.devices : [];
+      list.replaceChildren();
+      for (const device of devices) {
+        const li = el('li');
+        const main = el('div');
+        main.append(el('span', 'device-name', device.name || device.id), el('span', 'device-meta', ` · ${device.kind || 'device'} · ${device.id}`));
+        li.append(main);
+        if (device.id === data.current) li.append(el('span', 'device-current', 'Dit apparaat'));
+        list.append(li);
+      }
+    } catch {
+      list.replaceChildren(el('li', 'share-list-empty', 'Apparaten niet geladen.'));
+    }
+  }
+
+  function openDevicesDialog() {
+    if (!state) return;
+    $('pair-result').hidden = true;
+    loadDevices();
+    const dialog = $('devices-dialog');
+    if (dialog && typeof dialog.showModal === 'function') dialog.showModal();
+    else if (dialog) dialog.setAttribute('open', '');
+  }
+
+  async function startPairing(kind) {
+    const isPhone = kind === 'phone';
+    const payload = isPhone
+      ? { deviceId: 'Merlijn-telefoon', deviceName: 'Merlijn-telefoon', kind: 'phone' }
+      : { deviceId: 'TovieLaptop', deviceName: 'TovieLaptop', kind: 'laptop' };
+    try {
+      const res = await fetch('/api/auth/pair/start', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        location.href = '/pair';
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      $('pair-code').textContent = data.code;
+      $('pair-link').value = data.pairUrl;
+      $('pair-expiry').textContent = `Geldig tot ${new Date(data.expiresAt).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' })} · eenmalig`;
+      $('pair-help').textContent = isPhone
+        ? 'Open de link op je telefoon of ga naar swarm.tovie.it.com/pair en voer de code in. Daarna is de telefoon gekoppeld.'
+        : `Open de link op de laptop om de browser te koppelen. Voor de brug: python scripts/swarm-view-pair.py --code ${data.code} --device TovieLaptop (of install.ps1 -PairCode ${data.code} -Device TovieLaptop).`;
+      $('pair-result').hidden = false;
+    } catch (error) {
+      $('pair-expiry').textContent = `Koppelcode maken mislukt: ${error.message}`;
+      $('pair-result').hidden = false;
+    }
+  }
+
+  async function logout() {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Still go to the pair page.
+    }
+    location.href = '/pair';
+  }
+
+  document.querySelectorAll('[data-close]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const dialog = $(button.getAttribute('data-close'));
+      if (dialog && typeof dialog.close === 'function') dialog.close();
+      else if (dialog) dialog.removeAttribute('open');
+    });
+  });
+  document.querySelectorAll('dialog.modal').forEach((dialog) => {
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog && typeof dialog.close === 'function') dialog.close();
+    });
+  });
+  $('share-open').addEventListener('click', openShareDialog);
+  $('devices-open').addEventListener('click', openDevicesDialog);
+  $('share-run').addEventListener('change', refreshSharePreview);
+  $('share-download').addEventListener('click', downloadShareCard);
+  $('share-create').addEventListener('click', createShareLink);
+  $('share-copy').addEventListener('click', () => copyInput('share-link', 'share-copy'));
+  $('pair-phone').addEventListener('click', () => startPairing('phone'));
+  $('pair-laptop').addEventListener('click', () => startPairing('laptop'));
+  $('pair-copy').addEventListener('click', () => copyInput('pair-link', 'pair-copy'));
+  $('logout-btn').addEventListener('click', logout);
+
   /* ---------- Mode, panels and polling ---------- */
 
   function ensureBuilt() {
@@ -1617,6 +2393,10 @@
       const headers = {};
       if (etag) headers['if-none-match'] = etag;
       const res = await fetch('/api/state', { cache: 'no-store', headers });
+      if (res.status === 401) {
+        location.href = '/pair';
+        return;
+      }
       if (res.status === 404) {
         if (mode !== 'empty') {
           mode = 'empty';

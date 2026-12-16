@@ -3,6 +3,7 @@ param(
   [string]$Device = "",
   [string]$KeyFile = "",
   [string]$Python = "",
+  [string]$PairCode = "",
   [switch]$PromptKey,
   [switch]$NoStart
 )
@@ -10,6 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Bridge = Join-Path $RepoRoot "scripts\freebuff-sync.py"
+$PairScript = Join-Path $RepoRoot "scripts\swarm-view-pair.py"
 $ServiceCmd = Join-Path $RepoRoot "scripts\win\freebuff-sync-service.cmd"
 $StopCmd = Join-Path $RepoRoot "scripts\win\freebuff-sync-stop.cmd"
 if (-not (Test-Path -LiteralPath $Bridge)) { throw "freebuff-sync.py niet gevonden in $RepoRoot." }
@@ -68,8 +70,28 @@ if (-not $PythonExe) {
   throw "Python 3.8 of nieuwer is niet gevonden. Installeer het met: winget install -e --id Python.Python.3.13 --scope user. Open daarna een nieuw terminalvenster en start dit script opnieuw."
 }
 
+$DeviceGiven = [bool]$Device
+if (-not $Device) { $Device = $env:COMPUTERNAME }
+$Device = ($Device -replace '[^A-Za-z0-9._-]+', '-').Trim('-._')
+if (-not $Device) { $Device = "device" }
+if ($Device.Length -gt 64) { $Device = $Device.Substring(0, 64) }
+$Url = $Url.Trim().TrimEnd('/')
+if (-not $Url) { throw "Geen Worker-URL opgegeven." }
+
 $keyValue = ""
-if ($KeyFile) {
+if ($PairCode) {
+  if (-not (Test-Path -LiteralPath $PairScript)) { throw "Koppelscript niet gevonden: $PairScript" }
+  & $PythonExe $PairScript --url $Url --code $PairCode --device $Device --key-file $KeyPath --config $ConfigPath
+  if ($LASTEXITCODE -ne 0) { throw "Koppelen met de koppelcode is mislukt (exit $LASTEXITCODE)." }
+  if (-not (Test-Path -LiteralPath $KeyPath)) { throw "Koppelen is gelukt, maar $KeyPath ontbreekt." }
+  $keyValue = (Get-Content -Raw -LiteralPath $KeyPath).Trim()
+  if (-not $DeviceGiven -and (Test-Path -LiteralPath $ConfigPath)) {
+    try {
+      $paired = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
+      if ($paired.device) { $Device = [string]$paired.device }
+    } catch {}
+  }
+} elseif ($KeyFile) {
   if (-not (Test-Path -LiteralPath $KeyFile)) { throw "Sleutelbestand niet gevonden: $KeyFile" }
   $keyValue = (Get-Content -Raw -LiteralPath $KeyFile).Trim()
 } elseif ($env:SWARM_VIEW_KEY) {
@@ -86,21 +108,14 @@ if ($KeyFile) {
   } catch {}
 }
 if (-not $keyValue -and $PromptKey) {
-  $secure = Read-Host "Plak de SWARM_KEY (invoer is verborgen)" -AsSecureString
+  $secure = Read-Host "Plak de apparaatsleutel (invoer is verborgen)" -AsSecureString
   $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
   try { $keyValue = ([Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)).Trim() }
   finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 }
 if (-not $keyValue) {
-  throw "Geen SWARM_KEY gevonden. Zet de sleutel in $KeyPath, geef -KeyFile mee of gebruik -PromptKey."
+  throw "Geen apparaatsleutel gevonden. Gebruik -PairCode voor een koppelcode, zet de sleutel in $KeyPath, geef -KeyFile mee of gebruik -PromptKey."
 }
-
-if (-not $Device) { $Device = $env:COMPUTERNAME }
-$Device = ($Device -replace '[^A-Za-z0-9._-]+', '-').Trim('-._')
-if (-not $Device) { $Device = "device" }
-if ($Device.Length -gt 64) { $Device = $Device.Substring(0, 64) }
-$Url = $Url.Trim().TrimEnd('/')
-if (-not $Url) { throw "Geen Worker-URL opgegeven." }
 
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 [IO.File]::WriteAllText($KeyPath, $keyValue, $utf8)

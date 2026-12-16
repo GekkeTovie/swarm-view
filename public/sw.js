@@ -1,12 +1,12 @@
 // Swarm view service worker: offline shell for the app, live network-only state.
-const CACHE = 'swarm-view-v1';
+const CACHE = 'swarm-view-v2';
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=3',
-  './app.js?v=3',
-  './vendor/anime.min.js?v=3',
-  './vendor/three.min.js?v=3',
+  './styles.css?v=4',
+  './app.js?v=4',
+  './vendor/anime.min.js?v=4',
+  './vendor/three.min.js?v=4',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -43,7 +43,9 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (response && response.ok) {
+          const responseUrl = response && response.url ? new URL(response.url) : null;
+          const isShell = response && response.ok && !response.redirected && responseUrl && responseUrl.origin === self.location.origin && (responseUrl.pathname === '/' || responseUrl.pathname === '/index.html');
+          if (isShell) {
             const copy = response.clone();
             caches.open(CACHE).then((cache) => cache.put(new URL('./index.html', self.registration.scope).href, copy)).catch(() => {});
           }

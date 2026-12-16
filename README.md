@@ -1,6 +1,6 @@
 # Swarm view
 
-Live donkere webpagina voor een lopende Freebuff-swarm. De skill `agent-fleet` houdt de swarm-state bij als JSON en publiceert die naar de Freebuff Site `swarm-view`. Het vaste adres is **https://swarm.tovie.it.com** (reverse proxy op de VPS naar de productie-Worker `https://swarm-view-4fwg1d.freebuff.site`; preview: https://swarm-view-4fwg1d-preview.freebuff.site). De pagina leest `/api/state` elke 1,2 seconde (15 seconden als het tabblad verborgen is), gebruikt ETag/304 en werkt alleen gewijzigde onderdelen bij. De pagina is installeerbaar als PWA (webmanifest, icons en service worker).
+Live donkere webpagina voor een lopende Freebuff-swarm. De skill `agent-fleet` houdt de swarm-state bij als JSON en publiceert die naar de Freebuff Site `swarm-view`. Het vaste adres is **https://swarm.tovie.it.com** (reverse proxy op de VPS naar de productie-Worker `https://swarm-view-4fwg1d.freebuff.site`; preview: https://swarm-view-4fwg1d-preview.freebuff.site). De pagina leest `/api/state` elke 1,2 seconde (15 seconden als het tabblad verborgen is), gebruikt ETag/304 en werkt alleen gewijzigde onderdelen bij. De pagina is installeerbaar als PWA (webmanifest, icons en service worker). De toegang is beveiligd: alleen Merlijns drie gekoppelde apparaten kunnen de pagina, `/api/state` en alle actie-endpoints gebruiken. Per swarm-run kan hij een deelbare kaart (PNG + openbare deellink) maken.
 
 ## Wat de pagina toont
 
@@ -8,24 +8,61 @@ Live donkere webpagina voor een lopende Freebuff-swarm. De skill `agent-fleet` h
 - **Board:** vier kolommen met zoekveld; kaarten tonen eigenaar, werkstroom en notitie.
 - **Members:** lijst met de orchestrator en het team; klik op een lid voor de detailweergave met gewerkte tijd, gewijzigde bestanden (+added/-removed), berichten met @mentions en taken. Op smalle schermen vervangt de detailweergave de lijst.
 - **Graph:** honeycomb met de orchestrator in het midden en de werkstromen eromheen; agenten staan in hun hex. Klik op een agent voor de detailweergave, klik op een hex voor het board.
+- **Deel kaart:** de knop `Deel kaart` opent een modal met de kaart van de gekozen run (1080×1350 PNG), **Download PNG**, **Deellink maken** en de lijst **Eerder gedeeld** met intrekken.
+- **Apparaten:** de knop `Apparaten` toont de gekoppelde apparaten, maakt koppelcodes voor telefoon en laptop en biedt **Uitloggen**.
 - Elke agent krijgt een procedureel pixel-avatar (deterministisch uit het agent-id) met eigen kleur en zachte gloed. Achtergrond: three.js-deeltjesveld. Overgangen: anime.js plus CSS. `prefers-reduced-motion` zet alle loops en overgangen uit.
 
 ## Bestanden
 
 - `public/`: de pagina (`index.html`, `styles.css`, `app.js`), `manifest.webmanifest`, `sw.js` (service worker) en `public/vendor/` met self-hosted `anime.min.js` (3.2.2) en `three.min.js` (r149) plus licenties
 - `public/icons/`: PWA-icons `icon-192.png`, `icon-512.png`, `icon-maskable-192.png`, `icon-maskable-512.png` en `apple-touch-icon.png`
-- `worker/worker.js`: Worker met `GET` (ETag/304), `POST /api/state` en `DELETE /api/state` op de R2-binding `FILES`, beveiligd met het secret `SWARM_KEY`, limiet 500000 tekens per POST. Elke brug schrijft met `x-swarm-device` naar `devices/<id>.json`; `GET` voegt de apparaten samen tot één live state, zet de apparaatnaam in rollen/beslissingen (ook bij één bron) en slaat apparaat-states zonder subagent-leden over.
+- `worker/worker.js`: Worker met apparaat-auth (R2 `auth/devices.json`, koppelcodes in `auth/pairing.json`, HttpOnly-cookie `swarm_session`, admin-endpoints onder `/api/auth/admin/*`), beveiligde assets en API, `GET` (ETag/304), `POST /api/state` en `DELETE /api/state` op de R2-binding `FILES` (limiet 500000 tekens per POST), en share-API plus openbare `/share/<id>`. Elke brug schrijft met `x-swarm-device` naar `devices/<id>.json`; `GET` voegt de apparaten samen tot één live state, zet de apparaatnaam in rollen/beslissingen (ook bij één bron), slaat apparaat-states zonder subagent-leden over en levert `usage`, `runs` en `shortTitle` voor de kaart.
 - `manifest.json`: deploy-manifest voor Freebuff Sites
 - `sample-state.json`: voorbeelddata met berichten, bestanden en gewerkte tijd
 - `scripts/swarm-view.mjs`: state bijwerken, publiceren en lokaal serveren (handmatige helper)
 - `scripts/demo-swarm.mjs`: gesimuleerde swarm die de hele keten test
-- `scripts/freebuff-sync.py`: automatische brug die actieve Freebuff-sessies lokaal uitleest en publiceert, met `--watchdog` voor automatisch herstarten
+- `scripts/freebuff-sync.py`: automatische brug die actieve Freebuff-sessies lokaal uitleest en publiceert, met `--watchdog` voor automatisch herstarten; verzamelt ook `usage`, `runs` en `shortTitle` voor de share-kaart
 - `scripts/freebuff-sync-sim.py`: nagebootste Freebuff-sessie (echte SQLite- en LevelDB-fixture) om de brug te testen
+- `scripts/swarm-view-auth.py`: admin- en herstelhulp voor apparaten (lijst, aanmaken, sleutel vernieuwen, koppelcode maken, intrekken) met de admin-sleutel uit `~/.agents/swarm-view-admin-key.txt` of `SWARM_ADMIN_KEY`
+- `scripts/swarm-view-pair.py`: wisselt een koppelcode in voor een eigen apparaatsleutel en schrijft `~/.agents/swarm-view.json` bij
 - `scripts/win/freebuff-sync-service.cmd`: verborgen Windows-launcher die de watchdog start
 - `scripts/win/freebuff-sync-stop.cmd`: stopt brug en watchdog
-- `scripts/win/install.ps1`: portable installatie voor Windows (config, sleutel, Python-pad, opstartitem en start)
+- `scripts/win/install.ps1`: portable installatie voor Windows (config, sleutel, Python-pad, opstartitem en start; `-PairCode` koppelt zonder de sleutel over te typen)
 - `scripts/vendor/chromium_reader/`: gevendorde LevelDB/Blink/Snappy-lezer met `LICENSE` en `PATCHES.txt`
 - `site.json`: lokale site-id en URL's (niet in Git; alleen voor beheer)
+
+## Toegang: alleen Merlijns drie apparaten
+
+De Worker beveiligt alles behalve de koppel- en deelroutes. Zonder geldige sessie of apparaatsleutel geeft `/` een redirect naar `/pair`, en geven `/api/state`, `/app.js`, `/styles.css`, `/vendor/*` en alle schrijf-endpoints `401`. Publiek zijn alleen `/pair`, `/share/<id>`, `/share/<id>.png`, `/manifest.webmanifest`, `/sw.js`, `/icons/*`, `/favicon.ico` en de auth-endpoints `/api/auth/login`, `/api/auth/pair/redeem`, `/api/auth/logout`, `/api/auth/me`.
+
+- **Apparaatsleutels:** elk apparaat heeft een eigen willekeurige sleutel `sv1_...`. De Worker bewaart alleen de SHA-256-hash in R2 `auth/devices.json`. De browser krijgt na inloggen of koppelen een HttpOnly-cookie `swarm_session` (Secure, SameSite=Lax, 1 jaar). Bruggen sturen `x-swarm-key: <apparaatsleutel>` en `x-swarm-device: <apparaat-id>`; een sleutel van apparaat A mag niet als apparaat B publiceren (`403`).
+- **Admin- en herstelsleutel:** `SWARM_KEY` in de Worker-env blijft de admin-sleutel. Bewaar hem buiten de repo in `~/.agents/swarm-view-admin-key.txt` (of `SWARM_ADMIN_KEY`). De pc-brug gebruikt hem niet meer; de oude `SWARM_KEY` blijft alleen als fallback voor bestaande bruggen en voor `swarm-view-auth.py`.
+- **Telefoon koppelen:** open op de pc `https://swarm.tovie.it.com`, klik op **Apparaten** en daarna op **Telefoon koppelen**. Er verschijnt een code `XXXX-XXXX` en een link; de code is 10 minuten geldig en eenmalig. Open op de telefoon `https://swarm.tovie.it.com/pair`, voer de code in en tik op **Koppelen**. De telefoon krijgt een eigen sleutel en cookie; daarna opent het dashboard. Op iPhone/Android kan hij daarna als PWA op het beginscherm.
+- **Laptop koppelen:** klik op de pc op **Apparaten → Laptop koppelen** en gebruik de code op de laptop:
+
+  ```powershell
+  git clone https://github.com/GekkeTovie/swarm-view.git "$env:USERPROFILE\swarm-view"
+  Set-Location "$env:USERPROFILE\swarm-view"
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\win\install.ps1 -PairCode XXXX-XXXX -Device TovieLaptop
+  ```
+
+  `install.ps1` geeft de code door aan `scripts/swarm-view-pair.py`, schrijft de nieuwe sleutel naar `~/.agents/swarm-view-key.txt`, zet `~/.agents/swarm-view.json` op `TovieLaptop` en start de brug. De laptop publiceert daarna met zijn eigen sleutel. Alleen de browser koppelen zonder brug: `python scripts/swarm-view-pair.py --code XXXX-XXXX --device TovieLaptop` en daarna inloggen via `/pair` met de apparaatsleutel, of de koppellink op de laptop openen.
+- **Bestaande laptop-sleutel:** de pc heeft al een apparaat `TovieLaptop` aangemaakt en de sleutel staat in `~/.agents/swarm-view-laptop-key.txt`. Wie geen code wil gebruiken, kopieert dat bestand naar `~/.agents/swarm-view-key.txt` op de laptop en start `install.ps1 -Device TovieLaptop`; een koppelcode vernieuwt de sleutel en maakt de oude ongeldig.
+- **Herstellen en intrekken:** `python swarm-view/scripts/swarm-view-auth.py list` toont apparaten; `reset --device TovieIT-PC --write-key ...` vernieuwt een sleutel; `pair --device ... --kind phone` maakt een code zonder dashboard; `revoke --device ...` trekt een apparaat in. Een verloren telefoon of laptop trek je direct in; de andere apparaten blijven werken. De admin-sleutel staat nooit in de repo of in de browser.
+- **Sessies:** `POST /api/auth/login {key}` logt een browser in met een apparaatsleutel; `POST /api/auth/logout` wist de cookie; `GET /api/auth/me` en `GET /api/auth/devices` tonen de huidige sessie en apparaten. `POST /api/auth/pair/start` maakt een code vanuit een ingelogd apparaat; `POST /api/auth/pair/redeem {code}` wisselt de code eenmalig in.
+- **Domein:** Caddy proxyt `swarm.tovie.it.com` naar de productie-Worker en geeft de oorspronkelijke host door in `X-Forwarded-Host`. De Worker gebruikt die host voor same-origin-controles en voor koppel- en deellinks, zodat ze `https://swarm.tovie.it.com/...` blijven en niet het upstream-adres tonen.
+
+## Deelbare swarm-kaart
+
+Klik in het dashboard op **Deel kaart**. De modal toont de kaart van de gekozen run als 1080×1350 PNG: korte titel (1-4 woorden), tokens van die run met opgesplitste input/output/cached/reasoning, en een honingraat met de orchestrator in het midden en de aangeroepen subagents eromheen (naam, rol, status). De kaart gebruikt alleen echte data uit de run:
+
+- **Tokens:** lokaal uit `run.metrics.usage`; cloud uit de `metrics`-events van de run (`payload.usage`, cumulatief, laatste waarde wint). Ontbreekt `totalTokens`, dan toont de kaart eerlijk `—` en "Tokens niet beschikbaar in deze run"; de brug vult total alleen als input+output bekend zijn.
+- **Titel:** de brug maakt `shortTitle` uit het deel voor ` - ` en de eerste vier woorden; de kaart gebruikt die korte titel, de volledige titel staat eronder.
+- **Agents:** de leden van die run met hun rol en status; de honingraat groeit mee tot 40 agents (eerste ring 6, daarna tweede ring).
+- **Downloaden:** **Download PNG** bewaart de kaart lokaal.
+- **Delen:** **Deellink maken** uploadt de PNG en metadata naar R2 (`shares/<id>.json` en `shares/<id>.png`) en geeft een openbare link `https://swarm.tovie.it.com/share/<id>`. Alleen kaarten die je zelf deelt zijn openbaar; het dashboard en `/api/state` blijven privé. De openbare pagina toont de PNG, de titel, tokens en agents, plus **Download PNG**.
+- **Intrekken:** in **Eerder gedeeld** klik je op `×` naast een kaart; de link geeft daarna `404`. `DELETE /api/share/<id>` doet hetzelfde via de API.
+- **API:** `POST /api/share` (ingelogd) met `{runId,title,shortTitle,status,startedAt,finishedAt,tokens,agents,pngBase64}`; `GET /api/shares` (ingelogd) voor de lijst; `DELETE /api/share/<id>` (ingelogd) om in te trekken. Publiek: `GET /share/<id>` en `GET /share/<id>.png?download=1`.
 
 ## Automatische live-koppeling (freebuff-sync)
 
@@ -54,15 +91,15 @@ python swarm-view/scripts/freebuff-sync.py --once --print  # state als JSON op s
 
 ### Installatie op een tweede Windows-pc (laptop)
 
-De repo bevat geen sleutel. Zet de sleutel één keer in `%USERPROFILE%\.agents\swarm-view-key.txt` (of geef `-KeyFile` mee of gebruik `-PromptKey`).
+De repo bevat geen sleutel. Gebruik een koppelcode van **Apparaten → Laptop koppelen** (of `swarm-view-auth.py pair --device TovieLaptop --kind laptop`):
 
 ```powershell
 git clone https://github.com/GekkeTovie/swarm-view.git "$env:USERPROFILE\swarm-view"
 Set-Location "$env:USERPROFILE\swarm-view"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\win\install.ps1 -Device TovieLaptop
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\win\install.ps1 -PairCode XXXX-XXXX -Device TovieLaptop
 ```
 
-Het script controleert Python 3.8+, schrijft `~/.agents/swarm-view.json`, `~/.agents/swarm-view-key.txt` en `~/.agents/swarm-view-python.txt`, maakt het opstartitem en start de brug. De standaard-URL is `https://swarm.tovie.it.com`; gebruik `-Url` voor een andere URL en `-NoStart` om alleen te installeren. Op een laptop met gebruiker Merli staat de repo daarna in `C:\Users\Merli\swarm-view`.
+Het script controleert Python 3.8+, wisselt de code in via `swarm-view-pair.py`, schrijft `~/.agents/swarm-view.json`, `~/.agents/swarm-view-key.txt` en `~/.agents/swarm-view-python.txt`, maakt het opstartitem en start de brug. Zonder code kan het ook met een bestaande sleutel: zet die in `%USERPROFILE%\.agents\swarm-view-key.txt` (of geef `-KeyFile` mee of gebruik `-PromptKey`). De standaard-URL is `https://swarm.tovie.it.com`; gebruik `-Url` voor een andere URL en `-NoStart` om alleen te installeren. Op een laptop met gebruiker Merli staat de repo daarna in `C:\Users\Merli\swarm-view`.
 
 ### Vast adres en reverse proxy (VPS)
 
@@ -93,7 +130,7 @@ De site heeft een webmanifest (`/manifest.webmanifest`), icons van 192 en 512 px
 - **Android (Chrome):** open `https://swarm.tovie.it.com`, tik op het menu (⋮) en kies **App installeren** of **Toevoegen aan startscherm**. De app opent daarna zonder browserbalk op het vaste adres.
 - **Desktop (Chrome/Edge):** open `https://swarm.tovie.it.com`, klik op het installatie-icoon in de adresbalk (of menu → **App installeren**).
 - **iPhone (Safari, optioneel):** open de site, tik op **Deel** en kies **Zet op beginscherm**.
-- Bij een wijziging aan de app-shell: verhoog `CACHE` in `public/sw.js` (nu `swarm-view-v1`) en deploy opnieuw.
+- Bij een wijziging aan de app-shell: verhoog `CACHE` in `public/sw.js` (nu `swarm-view-v2`) en deploy opnieuw.
 
 ### Test met een nagebootste sessie
 
@@ -107,7 +144,7 @@ python swarm-view/scripts/freebuff-sync.py --interval 1 --state "$SIMDIR/state.j
   --lock-file "$SIMDIR/sync.lock"
 ```
 
-De laatste run live op de Preview-site: de pagina ging zonder reload van `Live` (6 leden, 3 van 6 taken klaar, Golf 1 Klaar / Golf 2 Bezig) naar `Klaar` (6 van 6 klaar, beide golven Klaar, 4 beslissingen) met nul consolefouten. De UI is niet gewijzigd; de Worker ondersteunt nu per apparaat een eigen state en voegt die samen.
+De laatste run live op `https://swarm.tovie.it.com`: de pc-brug publiceert met de eigen sleutel van `TovieIT-PC` (7 leden, 7 taken, 26.968.507 tokens, korte titel `HF FPV game picker`). Getest zijn: geen toegang zonder sleutel (`/` → `/pair`, `/api/state` en `/app.js` → `401`), apparaatsleutels voor pc en laptop, koppelcode voor de telefoon, share-kaart maken/bekijken/intrekken, en de weergave op 390 px en desktop met nul consolefouten.
 
 ### Freebuff-limieten voor Merlijn (gratis gebruiker)
 
@@ -122,7 +159,7 @@ De laatste run live op de Preview-site: de pagina ging zonder reload van `Live` 
 node swarm-view/scripts/swarm-view.mjs serve swarm-view/sample-state.json --port 4173
 ```
 
-Open `http://127.0.0.1:4173/` in de lokale browser.
+Open `http://127.0.0.1:4173/` in de lokale browser. Deze lokale server serveert alleen de statische bestanden en omzeilt de Worker-auth; gebruik de preview- of productie-URL om toegangscontrole te testen.
 
 ## Bijwerken en publiceren
 
@@ -139,7 +176,7 @@ node swarm-view/scripts/swarm-view.mjs push swarm-view/sample-state.json
 
 Elke wijziging draait onder een lockbestand (`<state>.lock`) en wordt atoom geschreven. Publiceren probeert het tot 3 keer met time-out; als dat faalt blijft de lokale state staan, meldt de helper de fout en eindigt met exitcode 1. Een volgende wijziging of `push` stuurt de volledige nieuwste staat opnieuw.
 
-Publiceren gebruikt `~/.agents/swarm-view.json` (`url` en `keyFile`), of de omgevingsvariabelen `SWARM_VIEW_URL` en `SWARM_VIEW_KEY`. Zonder config werkt de helper alleen lokaal. De site zelf draait op de Freebuff-site: deploy naar **production** voor `https://swarm-view-4fwg1d.freebuff.site` (waar `https://swarm.tovie.it.com` naartoe proxyt); deploy naar **preview** alleen voor ontwikkeling. De productie-omgeving heeft de R2-binding `FILES` en het secret `SWARM_KEY` nodig.
+Publiceren gebruikt `~/.agents/swarm-view.json` (`url`, `keyFile` en `device`), of de omgevingsvariabelen `SWARM_VIEW_URL`, `SWARM_VIEW_KEY` en `SWARM_VIEW_DEVICE`. Gebruik daarvoor de apparaatsleutel van dat apparaat; `SWARM_KEY` is alleen de admin-/herstelsleutel. Zonder config werkt de helper alleen lokaal. De site zelf draait op de Freebuff-site: deploy naar **production** voor `https://swarm-view-4fwg1d.freebuff.site` (waar `https://swarm.tovie.it.com` naartoe proxyt); deploy naar **preview** alleen voor ontwikkeling. De productie-omgeving heeft de R2-binding `FILES` en het secret `SWARM_KEY` nodig.
 
 ## Demo-swarm
 

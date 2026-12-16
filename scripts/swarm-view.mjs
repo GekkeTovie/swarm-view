@@ -111,13 +111,17 @@ async function withLock(file, task) {
 
 function viewConfig() {
   if (process.env.SWARM_VIEW_URL && process.env.SWARM_VIEW_KEY) {
-    return { url: process.env.SWARM_VIEW_URL.replace(/\/$/, ''), key: process.env.SWARM_VIEW_KEY };
+    return {
+      url: process.env.SWARM_VIEW_URL.replace(/\/$/, ''),
+      key: process.env.SWARM_VIEW_KEY,
+      device: process.env.SWARM_VIEW_DEVICE || '',
+    };
   }
   const file = join(homedir(), '.agents', 'swarm-view.json');
   if (!existsSync(file)) return null;
   const cfg = JSON.parse(readFileSync(file, 'utf8'));
   const key = cfg.key || (cfg.keyFile && existsSync(cfg.keyFile) ? readFileSync(cfg.keyFile, 'utf8').trim() : '');
-  return cfg.url && key ? { url: cfg.url.replace(/\/$/, ''), key } : null;
+  return cfg.url && key ? { url: cfg.url.replace(/\/$/, ''), key, device: cfg.device || '' } : null;
 }
 
 async function publishState(state) {
@@ -126,9 +130,11 @@ async function publishState(state) {
   let lastError = null;
   for (let attempt = 1; attempt <= PUBLISH_ATTEMPTS; attempt++) {
     try {
+      const headers = { 'content-type': 'application/json', 'x-swarm-key': cfg.key };
+      if (cfg.device) headers['x-swarm-device'] = cfg.device;
       const res = await fetch(`${cfg.url}/api/state`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-swarm-key': cfg.key },
+        headers,
         body: JSON.stringify(state),
         signal: AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
       });

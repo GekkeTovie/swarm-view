@@ -75,6 +75,57 @@ def slug(text, limit=26) -> str:
     return value[:limit].strip("-") or "agent"
 
 
+def normalize_usage(value):
+    """Keep only real token numbers from a Freebuff metrics/usage object."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for field in ("inputTokens", "outputTokens", "cachedInputTokens", "reasoningOutputTokens", "totalTokens"):
+        number = value.get(field)
+        if isinstance(number, bool) or not isinstance(number, (int, float)):
+            continue
+        if number < 0 or number != number or number in (float("inf"), float("-inf")):
+            continue
+        out[field] = int(number) if float(number).is_integer() else float(number)
+    if "totalTokens" not in out and "inputTokens" in out and "outputTokens" in out:
+        out["totalTokens"] = out["inputTokens"] + out["outputTokens"]
+    cost = value.get("costUsd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+        out["costUsd"] = cost
+    return out or None
+
+
+def merge_usage(values):
+    valid = [item for item in (normalize_usage(value) for value in values) if item]
+    if not valid:
+        return None
+    out = {}
+    for field in ("inputTokens", "outputTokens", "cachedInputTokens", "reasoningOutputTokens", "totalTokens", "costUsd"):
+        numbers = [item[field] for item in valid if field in item]
+        if numbers:
+            out[field] = sum(numbers)
+    return out or None
+
+
+def card_title(title, prompt=""):
+    """Short share-card title: the goal or subject in 1 to 4 words."""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text or re.match(r"^Freebuff( live)?: \d+ sessie", text, re.IGNORECASE):
+        text = re.sub(r"\s+", " ", str(prompt or "")).strip()
+    text = re.sub(r"[`*_#>\[\]]", "", text)
+    for separator in (" - ", " — ", " – ", " | ", ": "):
+        if separator in text:
+            text = text.split(separator, 1)[0]
+            break
+    words = [word for word in re.split(r"\s+", text) if word]
+    if not words:
+        return "Swarm run"
+    out = " ".join(words[:4]).strip(" .,;:!?-")
+    if len(out) > 34:
+        out = out[:33].rstrip() + "…"
+    return out or "Swarm run"
+
+
 def iso_ms(ms) -> str:
     try:
         value = float(ms)
@@ -738,6 +789,8 @@ class CloudRunState:
         self.agent_seen = False
         self.stale = False
         self.last_error = ""
+        self.usage = None
+        self.cost_usd = None
 
     def update_chat(self, chat, now_ms):
         title = str(chat.get("title") or "").strip()
@@ -764,6 +817,15 @@ class CloudRunState:
                     prompt = payload.get("prompt")
                     if isinstance(prompt, str) and prompt.strip():
                         self.prompt = prompt
+                continue
+            if kind == "metrics":
+                if isinstance(payload, dict):
+                    usage = normalize_usage(payload.get("usage"))
+                    if usage:
+                        self.usage = usage
+                    cost = payload.get("costUsd")
+                    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+                        self.cost_usd = cost
                 continue
             if kind != "event" or not isinstance(payload, dict):
                 continue
@@ -961,6 +1023,10 @@ class CloudRunState:
             "error": self.error or None,
             "parts": parts,
         }
+        if self.usage:
+            run["usage"] = dict(self.usage)
+        if self.cost_usd is not None:
+            run["costUsd"] = self.cost_usd
         saved = self.last_event_ms if live else (self.finished_ms or self.last_event_ms)
         return {
             "threadId": self.chat_id,
@@ -1300,6 +1366,15 @@ def build_session_state(session, all_threads, used_ids, used_handles, now_ms, se
     if not title_source or title_source.lower() in ("hey", "new chat", "nieuwe chat"):
         title_source = short(prompt, 64) or "Freebuff-sessie"
     title = short(title_source, 80)
+    short_title = card_title(title, prompt)
+    metrics = run.get("metrics") if isinstance(run.get("metrics"), dict) else {}
+    usage = normalize_usage(run.get("usage"))
+    if usage is None:
+        usage = normalize_usage(metrics.get("usage"))
+    if usage is not None and "costUsd" not in usage:
+        cost = run.get("costUsd", metrics.get("costUsd"))
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+            usage["costUsd"] = cost
     run_status = str(run.get("status") or item.get("status") or "running").lower()
     live = run_status in ("running", "queued", "in_progress", "streaming", "working", "active")
     run_terminal_done = run_status in ("completed", "complete", "success", "done", "finished")
@@ -1639,9 +1714,21 @@ def build_session_state(session, all_threads, used_ids, used_handles, now_ms, se
             "text": closing,
         })
 
+    agent_summaries = [
+        {
+            "id": member.get("id"),
+            "name": member.get("name") or member.get("id"),
+            "role": member.get("role") or "",
+            "status": member.get("status") or "",
+            "orchestrator": bool(re.search(r"orchestrator", str(member.get("role") or ""), re.IGNORECASE)),
+        }
+        for member in members
+        if member.get("id")
+    ]
     return {
         "threadId": thread_id,
         "title": title,
+        "shortTitle": short_title,
         "prompt": prompt,
         "live": live,
         "runId": run_id,
@@ -1649,6 +1736,8 @@ def build_session_state(session, all_threads, used_ids, used_handles, now_ms, se
         "finishedAt": run_end,
         "savedAt": session["savedAt"],
         "runStatus": run_status,
+        "usage": usage,
+        "agents": agent_summaries,
         "threads": threads,
         "tasks": tasks,
         "members": members,
@@ -1771,6 +1860,19 @@ def build_state(sessions, threads, now_ms, seen):
     if len(decisions_out) > 40:
         decisions_out = decisions_out[-40:]
     started_ms = min((item["startedAt"] for item in built_sessions if item["startedAt"]), default=now_ms)
+    runs_out = [
+        {
+            "id": item["runId"],
+            "title": item["title"],
+            "shortTitle": item.get("shortTitle") or card_title(item["title"], item.get("prompt")),
+            "status": "live" if item["live"] else "done",
+            "startedAt": iso_ms(item["startedAt"]) if item.get("startedAt") else "",
+            "finishedAt": iso_ms(item["finishedAt"]) if item.get("finishedAt") else None,
+            "usage": item.get("usage"),
+            "agents": item.get("agents") or [],
+        }
+        for item in built_sessions
+    ]
     state = {
         "schema": 1,
         "title": title,
@@ -1782,7 +1884,12 @@ def build_state(sessions, threads, now_ms, seen):
         "tasks": tasks_out,
         "members": members_out,
         "decisions": decisions_out,
+        "usage": merge_usage(item.get("usage") for item in built_sessions),
+        "runs": runs_out,
     }
+    if len(runs_out) == 1:
+        state["runId"] = runs_out[0]["id"]
+        state["shortTitle"] = runs_out[0]["shortTitle"]
     return state
 
 

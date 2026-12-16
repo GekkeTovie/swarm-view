@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Swarm view</title>
   <meta name="description" content="Live overzicht van een lopende Freebuff-swarm: werkstromen, taken, team, beslissingen, agentcontext en samenhang.">
+  <meta name="robots" content="noindex, nofollow">
   <meta name="theme-color" content="#0b0d0c">
   <meta name="color-scheme" content="dark">
   <meta name="mobile-web-app-capable" content="yes">
@@ -14,10 +15,10 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="./styles.css?v=3">
-  <script src="./vendor/anime.min.js?v=3" defer></script>
-  <script src="./vendor/three.min.js?v=3" defer></script>
-  <script src="./app.js?v=3" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=4">
+  <script src="./vendor/anime.min.js?v=4" defer></script>
+  <script src="./vendor/three.min.js?v=4" defer></script>
+  <script src="./app.js?v=4" defer></script>
 </head>
 <body>
   <canvas id="bg-canvas" class="bg-canvas" aria-hidden="true"></canvas>
@@ -30,6 +31,10 @@
       <div class="header-meta">
         <p id="swarm-status" class="chip chip-idle"><span id="swarm-chip-dot" class="dot s-open"></span><span id="swarm-chip-text">Laden</span></p>
         <p id="swarm-updated" class="updated mono"></p>
+        <div class="header-actions">
+          <button type="button" id="share-open" class="btn btn-secondary btn-sm" disabled>Deel kaart</button>
+          <button type="button" id="devices-open" class="btn btn-secondary btn-sm" disabled>Apparaten</button>
+        </div>
       </div>
     </div>
     <nav class="tabs" aria-label="Weergaven">
@@ -56,6 +61,69 @@
     <section id="panel-graph" class="panel" role="tabpanel" aria-labelledby="tab-graph" tabindex="0" hidden></section>
     <noscript><p class="notice">Deze pagina werkt met JavaScript en leest de swarm-state van /api/state.</p></noscript>
   </main>
+  <dialog id="share-dialog" class="modal" aria-labelledby="share-title">
+    <div class="modal-head">
+      <h2 id="share-title">Deelbare swarm-kaart</h2>
+      <button type="button" class="icon-btn modal-close" data-close="share-dialog" aria-label="Sluiten">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="share-layout">
+        <div class="share-preview-wrap">
+          <canvas id="share-canvas" width="1080" height="1350" aria-label="Voorbeeld van de deelbare swarm-kaart"></canvas>
+        </div>
+        <div class="share-side">
+          <label class="field-label" for="share-run">Run</label>
+          <select id="share-run" class="select"></select>
+          <p id="share-meta" class="share-meta"></p>
+          <div class="share-actions">
+            <button type="button" id="share-download" class="btn">Download PNG</button>
+            <button type="button" id="share-create" class="btn btn-secondary">Deellink maken</button>
+          </div>
+          <p id="share-status" class="share-status" role="status"></p>
+          <div id="share-link-box" class="share-link-box" hidden>
+            <label class="field-label" for="share-link">Openbare deellink</label>
+            <div class="share-link-row">
+              <input id="share-link" class="search-input" readonly>
+              <button type="button" id="share-copy" class="btn btn-secondary">Kopieer</button>
+            </div>
+            <p class="share-hint">Alleen deze kaart is openbaar. Het dashboard en de live state blijven privé.</p>
+          </div>
+          <section class="share-existing">
+            <h3>Eerder gedeeld</h3>
+            <ul id="share-list" class="share-list"></ul>
+          </section>
+        </div>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="devices-dialog" class="modal" aria-labelledby="devices-title">
+    <div class="modal-head">
+      <h2 id="devices-title">Apparaten</h2>
+      <button type="button" class="icon-btn modal-close" data-close="devices-dialog" aria-label="Sluiten">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="share-hint">Alleen deze apparaten kunnen de swarm view bekijken en publiceren.</p>
+      <ul id="device-list" class="device-list"></ul>
+      <div class="device-pair-actions">
+        <button type="button" id="pair-phone" class="btn">Telefoon koppelen</button>
+        <button type="button" id="pair-laptop" class="btn btn-secondary">Laptop koppelen</button>
+      </div>
+      <div id="pair-result" class="pair-result" hidden>
+        <p class="field-label">Koppelcode</p>
+        <p id="pair-code" class="pair-code mono"></p>
+        <p id="pair-expiry" class="share-hint"></p>
+        <label class="field-label" for="pair-link">Link</label>
+        <div class="share-link-row">
+          <input id="pair-link" class="search-input" readonly>
+          <button type="button" id="pair-copy" class="btn btn-secondary">Kopieer</button>
+        </div>
+        <p id="pair-help" class="share-hint"></p>
+      </div>
+      <div class="device-footer">
+        <button type="button" id="logout-btn" class="btn btn-secondary">Uitloggen</button>
+      </div>
+    </div>
+  </dialog>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
