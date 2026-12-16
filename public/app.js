@@ -11,6 +11,8 @@
   const MEMBER_DOT = { working: 's-running', idle: 's-open', done: 's-done' };
   const NS = 'http://www.w3.org/2000/svg';
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const narrowGraph = window.matchMedia('(max-width: 46rem)');
+  const graphCompact = () => narrowGraph.matches;
 
   const $ = (id) => document.getElementById(id);
   let state = null;
@@ -1144,9 +1146,8 @@
       return li;
     };
     legend.append(legendItem('', 'Klaar'), legendItem('dashed', 'Lopend'), legendItem('wait', 'Wacht'));
-    const hint = el('p', 'graph-hint', 'Veeg opzij om de hele honingraat te zien.');
     const list = el('ul', 'graph-list');
-    wrap.append(head, stage, hint, legend, list);
+    wrap.append(head, stage, legend, list);
     ui.graph = { svg, count, list, layoutSig: '', threadEls: new Map(), linkEls: new Map() };
     return wrap;
   }
@@ -1180,8 +1181,33 @@
     }
     return pts.join(' ');
   }
-  function graphLayout(threads) {
+  function graphLayout(threads, compact) {
     const R = 130;
+    if (compact) {
+      const CX = 0;
+      const CY = 0;
+      const h = (Math.sqrt(3) * R) / 2;
+      const colX = R + 7;
+      const rowStep = Math.sqrt(3) * R + 14;
+      const firstRowY = h + 20 + h;
+      const centers = threads.map((_, i) => {
+        const row = Math.floor(i / 2);
+        const single = i === threads.length - 1 && threads.length % 2 === 1;
+        const x = single ? CX : CX + (i % 2 === 0 ? -colX : colX);
+        return { x, y: CY + firstRowY + row * rowStep };
+      });
+      let minX = CX - R - 24;
+      let maxX = CX + R + 24;
+      let minY = CY - h - 24;
+      let maxY = CY + h + 24;
+      for (const c of centers) {
+        minX = Math.min(minX, c.x - R - 24);
+        maxX = Math.max(maxX, c.x + R + 24);
+        minY = Math.min(minY, c.y - h - 24);
+        maxY = Math.max(maxY, c.y + h + 24);
+      }
+      return { R, CX, CY, h, centers, viewBox: `${minX.toFixed(0)} ${minY.toFixed(0)} ${(maxX - minX).toFixed(0)} ${(maxY - minY).toFixed(0)}`, compact: true };
+    }
     const CX = 500;
     const CY = 310;
     const h = (Math.sqrt(3) * R) / 2;
@@ -1210,14 +1236,15 @@
       minY = Math.min(minY, c.y - h - 24);
       maxY = Math.max(maxY, c.y + h + 24);
     }
-    return { R, CX, CY, h, centers, viewBox: `${minX.toFixed(0)} ${minY.toFixed(0)} ${(maxX - minX).toFixed(0)} ${(maxY - minY).toFixed(0)}` };
+    return { R, CX, CY, h, centers, viewBox: `${minX.toFixed(0)} ${minY.toFixed(0)} ${(maxX - minX).toFixed(0)} ${(maxY - minY).toFixed(0)}`, compact: false };
   }
 
   function buildGraphMarkup() {
     const threads = state.threads;
     const members = state.members;
     const orch = members.find(isOrch) || null;
-    const layout = graphLayout(threads);
+    const compact = graphCompact();
+    const layout = graphLayout(threads, compact);
     const { R, CX, CY, centers, viewBox } = layout;
     const total = state.tasks.length;
     const done = state.tasks.filter((t) => t.status === 'done').length;
@@ -1245,10 +1272,10 @@
       const st = threadStatus(t);
       const tasks = threadTasks(t);
       const tDone = tasks.filter((x) => x.status === 'done').length;
-      const lines = wrapTitle(t.name || t.id, 16, 2);
-      const titleY = lines.length > 1 ? -76 : -66;
-      const titleSvg = lines.map((line, li) => `<text class="hex-title" x="${c.x}" y="${c.y + titleY + li * 18}">${esc(line)}</text>`).join('');
-      const progressY = lines.length > 1 ? -38 : -42;
+      const lines = wrapTitle(t.name || t.id, compact ? 13 : 16, 2);
+      const titleY = lines.length > 1 ? (compact ? -78 : -76) : -66;
+      const titleSvg = lines.map((line, li) => `<text class="hex-title" x="${c.x}" y="${c.y + titleY + li * (compact ? 21 : 18)}">${esc(line)}</text>`).join('');
+      const progressY = lines.length > 1 ? (compact ? -36 : -38) : -42;
       const agents = (t.agents || []).map(memberById).filter(Boolean);
       const shown = agents.slice(0, 4);
       const spacing = 52;
@@ -1261,7 +1288,7 @@
         const active = memberStatus(m) === 'working';
         const handle = handleOf(m);
         const role = m.role || 'Teamlid';
-        agentSvg += `<g class="hex-agent${active ? ' active' : ''}" data-member="${esc(m.id)}" tabindex="0" role="button" aria-label="${esc(handle)} — ${esc(role)}" style="--agent-color: ${data.color}"><title>${esc(handle)} — ${esc(role)}</title><rect class="hex-avatar-bg" x="${(ax - 20).toFixed(1)}" y="${(ay - 20).toFixed(1)}" width="40" height="40" rx="9"/><svg x="${(ax - 17).toFixed(1)}" y="${(ay - 17).toFixed(1)}" width="34" height="34" viewBox="0 0 9 9" shape-rendering="crispEdges">${data.rects}</svg><text x="${ax.toFixed(1)}" y="${(ay + 34).toFixed(1)}">${esc(truncate(handle, 9))}</text></g>`;
+        agentSvg += `<g class="hex-agent${active ? ' active' : ''}" data-member="${esc(m.id)}" tabindex="0" role="button" aria-label="${esc(handle)} — ${esc(role)}" style="--agent-color: ${data.color}"><title>${esc(handle)} — ${esc(role)}</title><rect class="hex-avatar-bg" x="${(ax - 20).toFixed(1)}" y="${(ay - 20).toFixed(1)}" width="40" height="40" rx="9"/><svg x="${(ax - 17).toFixed(1)}" y="${(ay - 17).toFixed(1)}" width="34" height="34" viewBox="0 0 9 9" shape-rendering="crispEdges">${data.rects}</svg><text x="${ax.toFixed(1)}" y="${(ay + 34).toFixed(1)}">${esc(truncate(handle, compact ? 8 : 9))}</text></g>`;
       });
       if (agents.length > 4) agentSvg += `<text class="hex-sub" x="${(c.x + (4 * spacing) / 2 + 8).toFixed(1)}" y="${(c.y + 18).toFixed(1)}">+${agents.length - 4}</text>`;
       if (!agents.length) agentSvg += `<text class="hex-sub" x="${c.x}" y="${c.y + 18}">Geen agenten</text>`;
@@ -1367,6 +1394,7 @@
       t: threads.map((t) => [t.id, t.name || t.id, (t.agents || []).join(',')]),
       m: members.map((m) => [m.id, m.name || m.id, handleOf(m)]),
       o: orch ? orch.id : null,
+      c: graphCompact() ? 1 : 0,
     });
     if (layoutSig !== g.layoutSig) rebuildGraph(layoutSig);
     else updateGraphInPlace();
@@ -2445,6 +2473,9 @@
       timer = setTimeout(load, HIDDEN_MS);
     }
   });
+
+  if (narrowGraph.addEventListener) narrowGraph.addEventListener('change', () => { if (mode === 'full' && state) syncGraph(); });
+  else if (narrowGraph.addListener) narrowGraph.addListener(() => { if (mode === 'full' && state) syncGraph(); });
 
   parseHash();
   activate(activeTab);
