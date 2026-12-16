@@ -1,0 +1,510 @@
+{
+  "schema": 1,
+  "title": "StillBell wapenset, golf 2",
+  "goal": "Bouw, test en documenteer de nieuwe zwaarden, schilden en bijlen voor StillBell.",
+  "status": "live",
+  "startedAt": "2026-12-16T12:40:00+01:00",
+  "updatedAt": "2026-12-16T18:39:50.682Z",
+  "threads": [
+    {
+      "id": "animatie",
+      "name": "Animatie",
+      "summary": "Greep, contactvenster en terugkeer voor zwaard, schild en bijl.",
+      "status": "running",
+      "agents": [
+        "ada",
+        "bram"
+      ]
+    },
+    {
+      "id": "combat",
+      "name": "Combat",
+      "summary": "Balanstest, schadevenster en blokgedrag tegen de combat-proef.",
+      "status": "running",
+      "agents": [
+        "cato",
+        "daan"
+      ]
+    },
+    {
+      "id": "ui",
+      "name": "Interface",
+      "summary": "Hud-icoon, voortgangsbalk en melding bij wapenwissel.",
+      "status": "running",
+      "agents": [
+        "eva"
+      ]
+    },
+    {
+      "id": "docs",
+      "name": "Documentatie",
+      "summary": "Wapentabel, changelog en testverslag voor de release.",
+      "status": "open",
+      "agents": [
+        "finn"
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "zwaard-greep",
+      "title": "Zwaard: greep animeren",
+      "thread": "animatie",
+      "status": "running",
+      "owner": "ada",
+      "note": "Tweede take loopt; contactvenster op 42 procent."
+    },
+    {
+      "id": "zwaard-terugkeer",
+      "title": "Zwaard: terugkeer naar idle",
+      "thread": "animatie",
+      "status": "done",
+      "owner": "ada",
+      "note": "Vastgelegd in 3 takes, check geslaagd."
+    },
+    {
+      "id": "schild-blok",
+      "title": "Schild: blokhouding",
+      "thread": "animatie",
+      "status": "done",
+      "owner": "bram",
+      "note": "Tweede take klaar; check geslaagd."
+    },
+    {
+      "id": "bijl-worp",
+      "title": "Bijl: worp en terugvangst",
+      "thread": "animatie",
+      "status": "open",
+      "owner": "bram",
+      "note": "Wacht op golf 3."
+    },
+    {
+      "id": "zwaard-schade",
+      "title": "Zwaard: schadevenster meten",
+      "thread": "combat",
+      "status": "done",
+      "owner": "cato",
+      "note": "Venster van 120 ms, past bij de tabel."
+    },
+    {
+      "id": "schild-stagger",
+      "title": "Schild: stagger testen",
+      "thread": "combat",
+      "status": "running",
+      "owner": "cato",
+      "note": "Tegen aanval 3 van de proefset."
+    },
+    {
+      "id": "bijl-balans",
+      "title": "Bijl: balans tegen zware vijand",
+      "thread": "combat",
+      "status": "blocked",
+      "owner": "daan",
+      "note": "Geblokkeerd: wapendata van golf 1 ontbreekt."
+    },
+    {
+      "id": "proefset-review",
+      "title": "Proefset reviewen",
+      "thread": "combat",
+      "status": "open",
+      "owner": "daan",
+      "note": "Start na afronding van de animatietaken."
+    },
+    {
+      "id": "hud-icoon",
+      "title": "Hud-icoon voor de wapenset",
+      "thread": "ui",
+      "status": "done",
+      "owner": "eva",
+      "note": "Variant B gekozen, staat in de tijdelijke map."
+    },
+    {
+      "id": "wisselmelding",
+      "title": "Melding bij wapenwissel",
+      "thread": "ui",
+      "status": "running",
+      "owner": "eva",
+      "note": "Tekst en timing staan; nog niet in de build."
+    },
+    {
+      "id": "voortgangsbalk",
+      "title": "Voortgangsbalk bij opladen",
+      "thread": "ui",
+      "status": "open",
+      "owner": "eva",
+      "note": "Wacht op de laadtijd uit combat."
+    },
+    {
+      "id": "hud-contrast",
+      "title": "Hud-contrast op donkere schermen meten",
+      "thread": "ui",
+      "status": "open",
+      "owner": "eva",
+      "note": ""
+    },
+    {
+      "id": "wapentabel",
+      "title": "Wapentabel bijwerken",
+      "thread": "docs",
+      "status": "done",
+      "owner": "finn",
+      "note": "Zwaarden en schilden staan erin."
+    },
+    {
+      "id": "changelog",
+      "title": "Changelog voor golf 2",
+      "thread": "docs",
+      "status": "open",
+      "owner": "finn",
+      "note": ""
+    },
+    {
+      "id": "testverslag",
+      "title": "Testverslag samenvoegen",
+      "thread": "docs",
+      "status": "open",
+      "owner": "finn",
+      "note": "Wacht op de proefset van combat."
+    },
+    {
+      "id": "leeswijzer",
+      "title": "Leeswijzer voor nieuwe medewerkers",
+      "thread": "docs",
+      "status": "done",
+      "owner": "finn",
+      "note": "Eerste versie staat klaar."
+    }
+  ],
+  "members": [
+    {
+      "id": "buffy",
+      "name": "Buffy",
+      "role": "Orchestrator",
+      "status": "working",
+      "doing": "Verdeelt golf 2 en keurt de receipts van golf 1.",
+      "handle": "@buffy",
+      "model": "swarm-orchestrator",
+      "workedMs": 1020000,
+      "files": [
+        {
+          "path": "swarm-state.json",
+          "added": 12,
+          "removed": 0
+        },
+        {
+          "path": "workers.md",
+          "added": 8,
+          "removed": 2
+        }
+      ],
+      "messages": [
+        {
+          "at": "2026-12-16T12:40:00+01:00",
+          "text": "Swarm gestart: 4 werkstromen en golf 1 met 6 subagents.",
+          "mentions": []
+        },
+        {
+          "at": "2026-12-16T13:02:00+01:00",
+          "text": "@ada @bram @cato @daan @eva @finn Golf 2 gestart: 4 subagents aan het werk, binnen de limiet van 6 per golf.",
+          "mentions": [
+            "@ada",
+            "@bram",
+            "@cato",
+            "@daan",
+            "@eva",
+            "@finn"
+          ]
+        },
+        {
+          "at": "2026-12-16T13:18:00+01:00",
+          "text": "@daan De blokkade bij bijl-balans staat; wacht op de beslissing van de klant.",
+          "mentions": [
+            "@daan"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ada",
+      "name": "Ada",
+      "role": "Subagent, animatie",
+      "status": "working",
+      "doing": "Bezig met Zwaard: greep animeren.",
+      "handle": "@ada",
+      "model": "swarm-worker",
+      "workedMs": 720000,
+      "files": [
+        {
+          "path": "assets/zwaard-greep.json",
+          "added": 48,
+          "removed": 6
+        },
+        {
+          "path": "assets/zwaard-terugkeer.json",
+          "added": 30,
+          "removed": 5
+        },
+        {
+          "path": "tests/zwaard-animatie.test.mjs",
+          "added": 24,
+          "removed": 0
+        }
+      ],
+      "messages": [
+        {
+          "at": "2026-12-16T12:44:00+01:00",
+          "text": "@buffy Greep animeren loopt; contactvenster op 42 procent.",
+          "mentions": [
+            "@buffy"
+          ]
+        },
+        {
+          "at": "2026-12-16T12:58:00+01:00",
+          "text": "@buffy Zwaard: greep animeren klaar in 3 takes, check geslaagd.",
+          "mentions": [
+            "@buffy"
+          ]
+        },
+        {
+          "at": "2026-12-16T13:06:00+01:00",
+          "text": "@buffy Terugkeer naar idle vastgelegd; ik pak de volgende taak op.",
+          "mentions": [
+            "@buffy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bram",
+      "name": "Bram",
+      "role": "Subagent, animatie",
+      "status": "idle",
+      "doing": "",
+      "handle": "@bram",
+      "model": "swarm-worker",
+      "workedMs": 480000,
+      "files": [
+        {
+          "path": "assets/schild-blok.json",
+          "added": 36,
+          "removed": 8
+        },
+        {
+          "path": "tests/schild-blok.test.mjs",
+          "added": 16,
+          "removed": 2
+        }
+      ],
+      "messages": [
+        {
+          "at": "2026-12-16T12:50:00+01:00",
+          "text": "@buffy Schild: blokhouding tweede take klaar; check geslaagd.",
+          "mentions": [
+            "@buffy"
+          ]
+        },
+        {
+          "at": "2026-12-16T13:08:00+01:00",
+          "text": "@buffy Bijl-worp wacht op golf 3; ik houd de blokhouding vrij voor review.",
+          "mentions": [
+            "@buffy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cato",
+      "name": "Cato",
+      "role": "Subagent, combat",
+      "status": "working",
+      "doing": "Bezig met Schild: stagger testen.",
+      "handle": "@cato",
+      "model": "swarm-worker",
+      "workedMs": 840000,
+      "files": [
+        {
+          "path": "combat/schadevenster.json",
+          "added": 18,
+          "removed": 4
+        },
+        {
+          "path": "combat/stagger-test.md",
+          "added": 22,
+          "removed": 3
+        }
+      ],
+      "messages": [
+        {
+          "at": "2026-12-16T12:55:00+01:00",
+          "text": "@buffy Schadevenster gemeten: 120 ms, past bij de tabel.",
+          "mentions": [
+            "@buffy"
+          ]
+        },
+        {
+          "at": "2026-12-16T13:12:00+01:00",
+          "text": "@daan Stagger-test loopt tegen aanval 3 van de proefset.",
+          "mentions": [
+            "@daan"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "daan",
+      "name": "Daan",
+      "role": "Reviewer, combat",
+      "status": "idle",
+      "doing": "Wacht op de geblokkeerde taak.",
+      "handle": "@daan",
+      "model": "swarm-reviewer",
+      "workedMs": 360000,
+      "files": [
+        {
+          "path": "combat/proefset-review.md",
+          "added": 28,
+          "removed": 0
+        }
+      ],
+      "messages": [
+        {
+          "at": "2026-12-16T13:05:00+01:00",
+          "text": "@cato Ik heb de proefset klaargezet; laat weten als de stagger-test klaar is.",
+          "mentions": [
+            "@cato"
+          ]
+        },
+        {
+          "at": "2026-12-16T13:16:00+01:00",
+          "text": "@buffy Bijl-balans is geblokkeerd op de wapendata van golf 1; ik wacht op de klant.",
+          "mentions": [
+            "@buffy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "eva",
+      "name": "Eva",
+      "role": "Subagent, interface",
+      "status": "working",
+      "doing": "Bezig met Melding bij wapenwissel.",
+      "handle": "@eva",
+      "model": "swarm-worker",
+      "workedMs": 600000,
+      "files": [
+        {
+          "path": "ui/hud-icoon.svg",
+          "added": 22,
+          "removed": 0
+        },
+        {
+          "path": "ui/wisselmelding.ts",
+          "added": 64,
+          "removed": 12
+        },
+        {
+          "path": "ui/voortgangsbalk.ts",
+          "added": 18,
+          "removed": 4
+        }
+      ],
+      "messages": [
+        {
+          "at": "2026-12-16T12:57:00+01:00",
+          "text": "@buffy Hud-icoon variant B gekozen; staat in de tijdelijke map.",
+          "mentions": [
+            "@buffy"
+          ]
+        },
+        {
+          "at": "2026-12-16T13:10:00+01:00",
+          "text": "@buffy Melding bij wapenwissel: tekst en timing staan, nog niet in de build.",
+          "mentions": [
+            "@buffy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "finn",
+      "name": "Finn",
+      "role": "Reviewer, documentatie",
+      "status": "idle",
+      "doing": "Geen actieve taak.",
+      "handle": "@finn",
+      "model": "swarm-reviewer",
+      "workedMs": 540000,
+      "files": [
+        {
+          "path": "docs/wapentabel.md",
+          "added": 44,
+          "removed": 10
+        },
+        {
+          "path": "docs/leeswijzer.md",
+          "added": 32,
+          "removed": 0
+        },
+        {
+          "path": "docs/changelog.md",
+          "added": 18,
+          "removed": 2
+        }
+      ],
+      "messages": [
+        {
+          "at": "2026-12-16T13:04:00+01:00",
+          "text": "@buffy Wapentabel bijgewerkt met zwaarden en schilden.",
+          "mentions": [
+            "@buffy"
+          ]
+        },
+        {
+          "at": "2026-12-16T13:14:00+01:00",
+          "text": "@buffy Leeswijzer eerste versie staat klaar; changelog wacht op golf 2.",
+          "mentions": [
+            "@buffy"
+          ]
+        }
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "at": "2026-12-16T12:40:00+01:00",
+      "by": "orchestrator",
+      "text": "Swarm gestart: 4 werkstromen en golf 1 met 6 subagents."
+    },
+    {
+      "at": "2026-12-16T12:52:00+01:00",
+      "by": "orchestrator",
+      "text": "Golf 1 afgerond: 5 taken klaar, 1 geblokkeerd gemeld."
+    },
+    {
+      "at": "2026-12-16T12:55:00+01:00",
+      "by": "board",
+      "text": "Bijltaken verplaatst naar golf 3 vanwege ontbrekende wapendata."
+    },
+    {
+      "at": "2026-12-16T13:02:00+01:00",
+      "by": "orchestrator",
+      "text": "Golf 2 gestart: 4 subagents aan het werk, binnen de limiet van 6 per golf."
+    },
+    {
+      "at": "2026-12-16T13:10:00+01:00",
+      "by": "board",
+      "text": "Hud-icoon variant B goedgekeurd en naar de build gemarkeerd."
+    },
+    {
+      "at": "2026-12-16T13:18:00+01:00",
+      "by": "orchestrator",
+      "text": "Blokkade bij bijl-balans gemeld; wacht op beslissing van de klant."
+    },
+    {
+      "at": "2026-12-16T12:26:51.387Z",
+      "by": "board",
+      "text": "Schildblok goedgekeurd en naar de build gemarkeerd."
+    }
+  ]
+}

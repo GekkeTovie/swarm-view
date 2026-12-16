@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swarm view</title>
+  <meta name="description" content="Live overzicht van een lopende Freebuff-swarm: werkstromen, taken, team, beslissingen, agentcontext en samenhang.">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css?v=3">
+  <script src="./vendor/anime.min.js?v=3" defer></script>
+  <script src="./vendor/three.min.js?v=3" defer></script>
+  <script src="./app.js?v=3" defer></script>
+</head>
+<body>
+  <canvas id="bg-canvas" class="bg-canvas" aria-hidden="true"></canvas>
+  <div class="bg-glow" aria-hidden="true"></div>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="headline">
+        <h1 id="swarm-title">Swarm view</h1>
+      </div>
+      <div class="header-meta">
+        <p id="swarm-status" class="chip chip-idle"><span id="swarm-chip-dot" class="dot s-open"></span><span id="swarm-chip-text">Laden</span></p>
+        <p id="swarm-updated" class="updated mono"></p>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="Weergaven">
+      <div class="tabs-inner" role="tablist" aria-label="Swarm-weergaven">
+        <button type="button" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" data-tab="overview">Overview</button>
+        <button type="button" role="tab" id="tab-board" aria-controls="panel-board" aria-selected="false" tabindex="-1" data-tab="board">Board <span id="tab-count-board" class="tab-count"></span></button>
+        <button type="button" role="tab" id="tab-members" aria-controls="panel-members" aria-selected="false" tabindex="-1" data-tab="members">Members <span id="tab-count-members" class="tab-count"></span></button>
+        <button type="button" role="tab" id="tab-graph" aria-controls="panel-graph" aria-selected="false" tabindex="-1" data-tab="graph">Graph</button>
+      </div>
+    </nav>
+  </header>
+  <main class="container">
+    <div id="banner" class="banner" role="status" hidden></div>
+    <div id="loading" class="skeleton">
+      <div class="sk-card"></div>
+      <div class="sk-card"></div>
+      <div class="sk-card"></div>
+      <div class="sk-card"></div>
+      <p class="visually-hidden" role="status">Swarm-state laden</p>
+    </div>
+    <section id="panel-overview" class="panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0"></section>
+    <section id="panel-board" class="panel" role="tabpanel" aria-labelledby="tab-board" tabindex="0" hidden></section>
+    <section id="panel-members" class="panel" role="tabpanel" aria-labelledby="tab-members" tabindex="0" hidden></section>
+    <section id="panel-graph" class="panel" role="tabpanel" aria-labelledby="tab-graph" tabindex="0" hidden></section>
+    <noscript><p class="notice">Deze pagina werkt met JavaScript en leest de swarm-state van /api/state.</p></noscript>
+  </main>
+</body>
+</html>

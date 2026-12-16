@@ -1,0 +1,5 @@
+Vendored copy of chromium-reader 0.1.1 (MIT, Daniel Hails / CCL Forensics).
+Local patches in _blink_deserializer.py and _v8_deserializer.py:
+  - Blink wire format v21: skip the 13-byte trailer pointer (0xFE + 8+4 bytes).
+  - V8: allow padding / verify-object tags in object key streams.
+  - V8: consume the END_DENSE_ARRAY tag (0x24) before the trailing counts.
