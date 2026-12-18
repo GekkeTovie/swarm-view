@@ -6,6 +6,11 @@ const DEVICE_PREFIX = 'devices/';
 const AUTH_DEVICES_KEY = 'auth/devices.json';
 const AUTH_PAIRING_KEY = 'auth/pairing.json';
 const SHARE_PREFIX = 'shares/';
+const EVENT_PREFIX = 'events/';
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const LIVE_STALE_MS = 30 * 60 * 1000;
+const MAX_LOG_EVENTS = 6000;
+const MAX_BATCH_EVENTS = 4000;
 const LIVE_TTL_MS = 120000;
 const DONE_TTL_MS = 600000;
 const MAX_DECISIONS = 40;
@@ -38,6 +43,7 @@ const validState = (state) =>
 
 const validDeviceId = (value) => typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value);
 const validShareId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(value);
+const validRunKey = (value) => typeof value === 'string' && /^\d{10,16}-[A-Za-z0-9_-]{1,80}$/.test(value);
 
 const strip = (value) => (value || '').trim().replace(/^W\//, '');
 
@@ -618,6 +624,293 @@ async function handleState(request, env) {
   return json({ error: 'Methode niet toegestaan.' }, 405, { allow: 'GET, POST, DELETE' });
 }
 
+/* ---------- Event log and 7-day replay ---------- */
+
+const EVENT_TYPES = ['start', 'turn', 'spawn', 'error', 'block', 'queue', 'end'];
+let lastEventPurge = 0;
+
+const eventSlug = (runId) =>
+  String(runId || '').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'run';
+
+const eventRunKey = (runId, startedAt) => `${Math.max(0, Math.floor(Number(startedAt) || 0))}-${eventSlug(runId)}`;
+
+function cleanEvent(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const type = String(raw.type || '');
+  if (!EVENT_TYPES.includes(type)) return null;
+  const t = Number(raw.t);
+  if (!Number.isFinite(t) || t <= 0) return null;
+  const id = shortText(String(raw.id || `${type}:${Math.round(t)}`), 64);
+  const out = { id, t: Math.round(t), type };
+  const text = (field, limit) => shortText(String(raw[field] ?? '').trim(), limit);
+  if (type === 'start') {
+    out.title = text('title', 120) || 'Swarm';
+    if (raw.shortTitle) out.shortTitle = text('shortTitle', 60);
+    if (raw.runId) out.runId = text('runId', 120);
+    if (raw.prompt) out.prompt = text('prompt', 300);
+    if (raw.device) out.device = text('device', 64);
+    if (raw.model) out.model = text('model', 80);
+  } else if (type === 'turn') {
+    const n = Number(raw.n);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    out.n = Math.round(n);
+    out.text = text('text', 240);
+    const tools = Number(raw.tools);
+    if (Number.isFinite(tools) && tools > 0) out.tools = Math.round(tools);
+  } else if (type === 'spawn') {
+    out.agent = text('agent', 80) || text('name', 80) || 'agent';
+    out.name = text('name', 80) || out.agent;
+    if (raw.role) out.role = text('role', 80);
+    const wave = Number(raw.wave);
+    if (Number.isFinite(wave) && wave > 0) out.wave = Math.round(wave);
+    const turn = Number(raw.turn);
+    if (Number.isFinite(turn) && turn > 0) out.turn = Math.round(turn);
+    const dur = Number(raw.dur);
+    if (Number.isFinite(dur) && dur > 0) out.dur = Math.round(dur);
+    if (raw.status) out.status = text('status', 24);
+  } else if (type === 'error' || type === 'block' || type === 'queue') {
+    out.text = text('text', 240);
+    if (raw.agent) out.agent = text('agent', 80);
+  } else if (type === 'end') {
+    const status = String(raw.status || 'done').toLowerCase();
+    out.status = ['done', 'failed', 'cancelled', 'blocked', 'stopped'].includes(status) ? status : 'done';
+    const tokens = Number(raw.tokens);
+    if (Number.isFinite(tokens) && tokens > 0) out.tokens = Math.round(tokens);
+    const agents = Number(raw.agents);
+    if (Number.isFinite(agents) && agents > 0) out.agents = Math.round(agents);
+  }
+  return out;
+}
+
+function parseEventLog(text) {
+  const events = [];
+  for (const line of String(text || '').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      const clean = cleanEvent(parsed);
+      if (clean) events.push(clean);
+    } catch {
+      // Skip a damaged line; the rest of the log stays readable.
+    }
+  }
+  return events;
+}
+
+function serializeEventLog(events) {
+  return events.map((event) => JSON.stringify(event)).join('\n') + '\n';
+}
+
+async function canReadReplays(request, env) {
+  const device = await authDevice(request, env);
+  if (device) return true;
+  return isAdminToken(headerToken(request), env);
+}
+
+async function purgeOldEvents(env, now, force = false) {
+  if (!force && now - lastEventPurge < 10 * 60 * 1000) return 0;
+  lastEventPurge = now;
+  const cutoff = now - RETENTION_MS;
+  let removed = 0;
+  let cursor;
+  do {
+    const listed = await env.FILES.list({ prefix: EVENT_PREFIX, limit: 1000, ...(cursor ? { cursor } : {}) });
+    for (const item of listed.objects || []) {
+      const file = String(item.key || '').split('/').pop() || '';
+      const started = Number(file.replace(/\.jsonl$/, '').split('-')[0]);
+      if (Number.isFinite(started) && started > 0 && started < cutoff) {
+        await env.FILES.delete(item.key);
+        removed += 1;
+      }
+    }
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor);
+  return removed;
+}
+
+function summarizeEvents(events, device, runKey, now) {
+  const start = events.find((event) => event.type === 'start') || null;
+  const end = [...events].reverse().find((event) => event.type === 'end') || null;
+  const startedAtMs = (start && Number(start.t)) || Number(String(runKey || '').split('-')[0]) || 0;
+  let lastT = startedAtMs;
+  let turns = 0;
+  let errors = 0;
+  let blocks = 0;
+  let queues = 0;
+  let waves = 0;
+  const agents = [];
+  const seenAgents = new Set();
+  for (const event of events) {
+    if (event.t > lastT) lastT = event.t;
+    if (event.type === 'turn') turns += 1;
+    else if (event.type === 'error') errors += 1;
+    else if (event.type === 'block') blocks += 1;
+    else if (event.type === 'queue') queues += 1;
+    else if (event.type === 'spawn') {
+      const key = event.agent || event.name;
+      if (!seenAgents.has(key)) {
+        seenAgents.add(key);
+        agents.push({
+          id: key,
+          name: event.name || key,
+          role: event.role || '',
+          wave: event.wave || 0,
+          turn: event.turn || 0,
+          dur: event.dur || 0,
+          status: event.status || '',
+        });
+      }
+      if (event.wave > waves) waves = event.wave;
+    }
+  }
+  const endedAtMs = end ? end.t : lastT;
+  const status = end
+    ? (end.status === 'done' ? 'done' : end.status)
+    : (now - lastT <= LIVE_STALE_MS ? 'live' : 'stopped');
+  const durationMs = Math.max(0, endedAtMs - startedAtMs);
+  return {
+    id: `${device}/${runKey}`,
+    device,
+    runKey,
+    runId: (start && start.runId) || '',
+    title: (start && start.title) || 'Swarm',
+    shortTitle: (start && start.shortTitle) || '',
+    prompt: (start && start.prompt) || '',
+    model: (start && start.model) || '',
+    status,
+    startedAtMs,
+    endedAtMs,
+    durationMs,
+    turns,
+    waves,
+    errors,
+    blocks,
+    queues,
+    tokens: (end && end.tokens) || 0,
+    agents,
+    agentCount: agents.length,
+    eventCount: events.length,
+  };
+}
+
+async function handleEventsApi(request, env, url) {
+  if (url.pathname !== '/api/events') return json({ error: 'Niet gevonden.' }, 404);
+  if (request.method !== 'POST') return json({ error: 'Methode niet toegestaan.' }, 405, { allow: 'POST' });
+  if (!sameOrigin(request)) return json({ error: 'Ongeldige oorsprong.' }, 403);
+  const auth = await authBridge(request, env);
+  if (auth.error) return auth.error;
+  if (!auth.device) return json({ error: 'Apparaat-id nodig voor de eventlog.' }, 400);
+  const device = auth.device;
+  if (!validDeviceId(device)) return json({ error: 'Ongeldig apparaat-id.' }, 400);
+  const text = await request.text();
+  if (text.length > 900000) return json({ error: 'Eventbatch is te groot.' }, 413);
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return json({ error: 'Ongeldige JSON.' }, 400);
+  }
+  const runId = shortText(String((body && body.runId) || '').trim(), 120);
+  if (!runId) return json({ error: 'runId ontbreekt.' }, 400);
+  const incoming = Array.isArray(body && body.events) ? body.events.slice(0, MAX_BATCH_EVENTS) : [];
+  const cleaned = incoming.map(cleanEvent).filter(Boolean);
+  if (!cleaned.length) return json({ ok: true, appended: 0, total: 0 });
+  const startedAt = Number(body && body.startedAt) || Math.min(...cleaned.map((event) => event.t));
+  const runKey = eventRunKey(runId, startedAt);
+  const key = `${EVENT_PREFIX}${device}/${runKey}.jsonl`;
+  const existingObject = await env.FILES.get(key);
+  const existing = parseEventLog(existingObject ? await existingObject.text() : '');
+  const seen = new Set(existing.map((event) => event.id));
+  let appended = 0;
+  for (const event of cleaned) {
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
+    existing.push(event);
+    appended += 1;
+  }
+  if (appended) {
+    existing.sort((a, b) => (a.t - b.t) || (EVENT_TYPES.indexOf(a.type) - EVENT_TYPES.indexOf(b.type)));
+    if (existing.length > MAX_LOG_EVENTS) {
+      const head = existing.filter((event) => event.type === 'start').slice(0, 1);
+      const tail = existing.slice(-(MAX_LOG_EVENTS - head.length));
+      existing.splice(0, existing.length, ...head, ...tail);
+    }
+    await env.FILES.put(key, serializeEventLog(existing), {
+      httpMetadata: { contentType: 'application/x-ndjson; charset=utf-8' },
+    });
+  }
+  if (Date.now() - lastEventPurge >= 10 * 60 * 1000) await purgeOldEvents(env, Date.now());
+  return json({ ok: true, appended, total: existing.length, id: `${device}/${runKey}` });
+}
+
+async function handleReplaysApi(request, env, url) {
+  if (request.method !== 'GET') return json({ error: 'Methode niet toegestaan.' }, 405, { allow: 'GET' });
+  if (!(await canReadReplays(request, env))) return json({ error: 'Niet ingelogd.' }, 401);
+  const now = Date.now();
+  if (url.pathname === '/api/replays') {
+    const replays = [];
+    const activeKeys = [];
+    let cursor;
+    do {
+      const listed = await env.FILES.list({ prefix: EVENT_PREFIX, limit: 1000, ...(cursor ? { cursor } : {}) });
+      for (const item of listed.objects || []) {
+        const key = String(item.key || '');
+        if (!key.endsWith('.jsonl')) continue;
+        const rest = key.slice(EVENT_PREFIX.length);
+        const slash = rest.indexOf('/');
+        if (slash <= 0) continue;
+        const device = rest.slice(0, slash);
+        const runKey = rest.slice(slash + 1).replace(/\.jsonl$/, '');
+        if (!validDeviceId(device) || !validRunKey(runKey)) continue;
+        const started = Number(runKey.split('-')[0]);
+        if (started < now - RETENTION_MS) {
+          await env.FILES.delete(key);
+          continue;
+        }
+        activeKeys.push({ key, device, runKey });
+      }
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor);
+    const chunkSize = 16;
+    for (let i = 0; i < activeKeys.length; i += chunkSize) {
+      const chunk = activeKeys.slice(i, i + chunkSize);
+      const loaded = await Promise.all(chunk.map(async ({ key, device, runKey }) => {
+        const object = await env.FILES.get(key);
+        if (!object) return null;
+        const events = parseEventLog(await object.text());
+        if (!events.length) return null;
+        return summarizeEvents(events, device, runKey, now);
+      }));
+      for (const summary of loaded) if (summary) replays.push(summary);
+    }
+    replays.sort((a, b) => b.startedAtMs - a.startedAtMs);
+    return json({ replays, retentionDays: 7, now });
+  }
+  const rest = url.pathname.slice('/api/replay/'.length).replace(/\/$/, '');
+  const parts = rest.split('/');
+  if (parts.length !== 2) return json({ error: 'Niet gevonden.' }, 404);
+  let device;
+  let runKey;
+  try {
+    device = decodeURIComponent(parts[0]);
+    runKey = decodeURIComponent(parts[1]);
+  } catch {
+    return json({ error: 'Ongeldige replay-id.' }, 400);
+  }
+  if (!validDeviceId(device) || !validRunKey(runKey)) return json({ error: 'Ongeldige replay-id.' }, 400);
+  const started = Number(runKey.split('-')[0]);
+  if (started < now - RETENTION_MS) {
+    await env.FILES.delete(`${EVENT_PREFIX}${device}/${runKey}.jsonl`);
+    return json({ error: 'Deze replay is ouder dan zeven dagen en opgeruimd.' }, 404);
+  }
+  const object = await env.FILES.get(`${EVENT_PREFIX}${device}/${runKey}.jsonl`);
+  if (!object) return json({ error: 'Replay niet gevonden.' }, 404);
+  const events = parseEventLog(await object.text());
+  if (!events.length) return json({ error: 'Replay is leeg.' }, 404);
+  const summary = summarizeEvents(events, device, runKey, now);
+  return json({ replay: { ...summary, events } });
+}
+
 /* ---------- Auth endpoints ---------- */
 
 async function createPairingCode(env, origin, { deviceId, deviceName, kind, createdBy }) {
@@ -1190,6 +1483,8 @@ export default {
 
     if (path.startsWith('/api/auth/')) return handleAuth(request, env, url);
     if (path === '/api/share' || path.startsWith('/api/share/') || path === '/api/shares') return handleShareApi(request, env, url);
+    if (path === '/api/events') return handleEventsApi(request, env, url);
+    if (path === '/api/replays' || path.startsWith('/api/replay/')) return handleReplaysApi(request, env, url);
     if (path === '/api/state') return handleState(request, env);
     if (path.startsWith('/api/')) return json({ error: 'Niet gevonden.' }, 404);
 

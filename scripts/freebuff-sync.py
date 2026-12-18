@@ -25,6 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1917,6 +1918,419 @@ def shrink_state(state):
 
 
 # ---------------------------------------------------------------------------
+# Replay event log (append-only, 7-day retention)
+# ---------------------------------------------------------------------------
+
+EVENT_REFRESH_SECONDS = 90.0
+EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+EVENT_TERMINAL_DONE = ("completed", "complete", "success", "done", "finished")
+EVENT_TERMINAL_FAILED = ("failed", "error")
+EVENT_CANCELLED = ("cancelled", "canceled")
+EVENT_BLOCK_WORDS = ("blocked", "approval", "hook", "guard", "denied", "toestemming", "goedkeuring", "fence")
+EVENT_QUEUE_WORDS = ("rate limit", "too many", "queue", "busy", "limit reached", "429", "wachtrij")
+EVENT_LIVE_STATUSES = ("running", "queued", "in_progress", "in-progress", "streaming", "working", "active", "starting", "waiting")
+EVENT_PRIORITY = {"start": 0, "turn": 1, "spawn": 2, "queue": 3, "error": 4, "block": 5, "end": 6}
+
+
+def event_id(run_id, kind, key) -> str:
+    return hashlib.sha1(f"{run_id}|{kind}|{key}".encode("utf-8")).hexdigest()[:16]
+
+
+def event_time(run_start, axis_end, index, total) -> int:
+    span = max(1, axis_end - run_start)
+    return int(run_start + span * index / max(1, total))
+
+
+def tool_input_dict(part) -> dict:
+    value = part.get("input") if isinstance(part, dict) else None
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def tool_output_text(part) -> str:
+    for field in ("error", "output", "result"):
+        value = part.get(field)
+        if not value:
+            continue
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+                if isinstance(parsed, dict):
+                    value = parsed.get("errorMessage") or parsed.get("message") or parsed.get("error") or value
+                elif isinstance(parsed, list):
+                    chunks = []
+                    for item in parsed:
+                        if isinstance(item, dict) and isinstance(item.get("value"), dict):
+                            val = item["value"]
+                            chunks.append(str(val.get("errorMessage") or val.get("message") or val.get("error") or ""))
+                        elif isinstance(item, dict):
+                            chunks.append(str(item.get("text") or item.get("content") or ""))
+                    if any(chunks):
+                        value = " ".join(chunk for chunk in chunks if chunk)
+            except Exception:
+                pass
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False)
+        text = short(value, 180)
+        if text:
+            return text
+    return ""
+
+
+def build_run_events(run, meta, thread_id, device, run_id, now_ms):
+    """Derive one deterministic event list for a run; ids are stable so appends dedupe."""
+    parts = [p for p in (run.get("parts") or []) if isinstance(p, dict)]
+    prompt = str(run.get("prompt") or "")
+    raw_title = str((meta or {}).get("title") or "").strip()
+    if not raw_title or raw_title.lower() in ("hey", "new chat", "nieuwe chat"):
+        raw_title = short(prompt, 64) or "Freebuff-sessie"
+    title = short(raw_title, 80)
+    short_title = card_title(title, prompt)
+    run_status = str(run.get("status") or "").lower()
+    live = run_status in EVENT_LIVE_STATUSES
+    run_start = as_ms(run.get("startedAt")) or now_ms
+    run_end = as_ms(run.get("finishedAt"))
+    if live:
+        run_end = 0
+    axis_end = run_end if (run_end and run_end > run_start) else max(now_ms, run_start + 1000)
+    total = max(1, len(parts))
+    metrics = run.get("metrics") if isinstance(run.get("metrics"), dict) else {}
+    usage = normalize_usage(run.get("usage")) or normalize_usage(metrics.get("usage")) or {}
+    model = str((meta or {}).get("model") or "")
+
+    def at(index):
+        return max(run_start, event_time(run_start, axis_end, index, total))
+
+    events = []
+    start_event = {
+        "id": event_id(run_id, "start", "start"),
+        "t": int(run_start),
+        "type": "start",
+        "title": title,
+        "shortTitle": short_title,
+        "runId": run_id,
+        "prompt": short(prompt, 260),
+        "device": device,
+    }
+    if model:
+        start_event["model"] = short(model, 60)
+    events.append(start_event)
+
+    turn_parts = [(i, p) for i, p in enumerate(parts) if p.get("kind") == "text" and str(p.get("text") or "").strip()]
+    if not turn_parts:
+        turn_parts = [(i, p) for i, p in enumerate(parts) if p.get("kind") == "tool" and p.get("toolName") == "spawn_agents"]
+    turn_indices = [i for i, _ in turn_parts]
+
+    def turn_for(index):
+        for pos, ti in enumerate(turn_indices):
+            if ti > index:
+                return pos + 1
+        return max(1, len(turn_indices))
+
+    previous_turn_index = -1
+    for pos, (index, part) in enumerate(turn_parts):
+        tools = sum(1 for p in parts[previous_turn_index + 1:index + 1] if p.get("kind") == "tool")
+        if part.get("kind") == "tool":
+            names = [str(e.get("name")).strip() for e in (tool_input_dict(part).get("agents") or []) if isinstance(e, dict) and e.get("name")]
+            text = f"Subagents aangeroepen: {', '.join(names[:6])}" + ("…" if len(names) > 6 else "") if names else "Subagents aangeroepen"
+        else:
+            text = short(part.get("text"), 220)
+        turn_event = {"id": event_id(run_id, "turn", pos), "t": at(index), "type": "turn", "n": pos + 1, "text": text}
+        if tools:
+            turn_event["tools"] = tools
+        events.append(turn_event)
+        previous_turn_index = index
+
+    wave = 0
+    spawn_anchor = {}
+    agent_ids = []
+    for index, part in enumerate(parts):
+        kind = part.get("kind")
+        if kind == "tool":
+            tool_name = str(part.get("toolName") or "")
+            if tool_name == "spawn_agents":
+                wave += 1
+                spawn_anchor[wave] = index
+                names = [str(e.get("name")).strip() for e in (tool_input_dict(part).get("agents") or []) if isinstance(e, dict) and e.get("name")]
+                if len(names) > 5:
+                    events.append({
+                        "id": event_id(run_id, "queue", f"wave{wave}"),
+                        "t": at(index),
+                        "type": "queue",
+                        "text": short(f"Golf {wave}: {len(names)} subagents aangevraagd (maximaal 5 tegelijk)", 220),
+                    })
+            status = str(part.get("status") or "").lower()
+            if status in ("failure", "error", "failed") or part.get("error"):
+                detail = tool_output_text(part)
+                text = short(f"{tool_name or 'tool'}: {detail}" if detail else f"{tool_name or 'tool'} mislukt", 220)
+                low = detail.lower()
+                if any(word in low for word in EVENT_BLOCK_WORDS):
+                    event_kind = "block"
+                elif any(word in low for word in EVENT_QUEUE_WORDS):
+                    event_kind = "queue"
+                else:
+                    event_kind = "error"
+                events.append({"id": event_id(run_id, event_kind, f"tool{index}"), "t": at(index), "type": event_kind, "text": text})
+        elif kind == "agent":
+            agent = str(part.get("id") or f"agent-{index}")
+            name = str(part.get("name") or part.get("displayName") or f"Subagent {len(agent_ids) + 1}").strip()
+            agent_type = str(part.get("agentType") or "").strip()
+            wave_no = max(1, wave)
+            anchor = spawn_anchor.get(wave_no, index)
+            spawn_event = {
+                "id": event_id(run_id, "spawn", agent),
+                "t": at(index),
+                "type": "spawn",
+                "agent": agent,
+                "name": short(name, 60),
+                "role": short(agent_type or f"Golf {wave_no}", 60),
+                "wave": wave_no,
+                "turn": turn_for(anchor),
+            }
+            finished = part.get("finishedAt")
+            try:
+                finished_number = float(finished) if finished is not None else None
+            except (TypeError, ValueError):
+                finished_number = None
+            if finished_number and finished_number > 0:
+                if finished_number > 1e12:
+                    duration = max(0, int(finished_number) - spawn_event["t"])
+                else:
+                    duration = int(finished_number * 60_000)
+                if duration:
+                    spawn_event["dur"] = min(duration, 24 * 60 * 60 * 1000)
+            agent_status = str(part.get("status") or "").lower()
+            if agent_status:
+                spawn_event["status"] = short(agent_status, 20)
+            events.append(spawn_event)
+            if agent not in agent_ids:
+                agent_ids.append(agent)
+            if agent_status in ("failed", "error"):
+                events.append({"id": event_id(run_id, "error", f"agent-{agent}"), "t": at(index), "type": "error", "text": short(f"Subagent {name} mislukt", 220), "agent": short(name, 60)})
+            elif agent_status == "blocked":
+                events.append({"id": event_id(run_id, "block", f"agent-{agent}"), "t": at(index), "type": "block", "text": short(f"Subagent {name} geblokkeerd", 220), "agent": short(name, 60)})
+
+    if run.get("error"):
+        events.append({"id": event_id(run_id, "error", "run"), "t": at(max(0, len(parts) - 1)), "type": "error", "text": short(f"Sessie: {run.get('error')}", 220)})
+
+    if run_status in EVENT_TERMINAL_DONE + EVENT_TERMINAL_FAILED + EVENT_CANCELLED + ("blocked",):
+        if run_status in EVENT_TERMINAL_DONE:
+            end_status = "done"
+        elif run_status in EVENT_TERMINAL_FAILED:
+            end_status = "failed"
+        elif run_status in EVENT_CANCELLED:
+            end_status = "cancelled"
+        else:
+            end_status = "blocked"
+        end_event = {
+            "id": event_id(run_id, "end", "end"),
+            "t": int(run_end if (run_end and run_end > run_start) else axis_end),
+            "type": "end",
+            "status": end_status,
+        }
+        tokens = usage.get("totalTokens") if isinstance(usage, dict) else None
+        if isinstance(tokens, (int, float)) and not isinstance(tokens, bool) and tokens > 0:
+            end_event["tokens"] = int(tokens)
+        end_event["agents"] = len(agent_ids)
+        events.append(end_event)
+
+    deduped = {}
+    for event in events:
+        deduped.setdefault(event["id"], event)
+    return sorted(deduped.values(), key=lambda e: (e["t"], EVENT_PRIORITY.get(e["type"], 9)))
+
+
+def collect_replay_runs(threads, now_ms, terminal_cache):
+    """Read local Freebuff runs with subagents from the last seven days."""
+    ldb_dir, blob_dir = discover_idb()
+    if not ldb_dir or not Path(ldb_dir).is_dir():
+        return []
+    cache = IndexedDbCache(Path(ldb_dir), blob_dir)
+    cache._load()
+    raw = {}
+    for seq, db_id, _store_id, index_id, rest, value in cache._records:
+        if index_id != 1:
+            continue
+        key_text = key_string(rest)
+        if not key_text:
+            continue
+        chunks = key_text.split(":", 2)
+        if len(chunks) < 3 or chunks[1] not in ACCOUNT_KINDS:
+            continue
+        kind, ident = chunks[1], chunks[2]
+        previous = raw.get((kind, ident))
+        if previous is None or seq > previous[0]:
+            raw[(kind, ident)] = (seq, db_id, rest, value)
+    runs_lists = {}
+    for (kind, ident), (_seq, db_id, rest, value) in raw.items():
+        if kind != "runs":
+            continue
+        decoded = cache.decode_record(value, db_id, rest, cache)
+        if not isinstance(decoded, dict):
+            continue
+        inner = decoded.get("value")
+        if not isinstance(inner, dict):
+            continue
+        runs_lists[ident] = {"savedAt": as_ms(decoded.get("savedAt")), "items": inner.get("items") if isinstance(inner.get("items"), list) else []}
+    cutoff = now_ms - EVENT_RETENTION_MS
+    terminal_statuses = EVENT_TERMINAL_DONE + EVENT_TERMINAL_FAILED + EVENT_CANCELLED + ("blocked",)
+    result = []
+    for thread_id, runs_list in runs_lists.items():
+        for item in runs_list["items"]:
+            if not isinstance(item, dict) or is_system_prompt(item.get("promptPreview")):
+                continue
+            run_id = item.get("id")
+            if not run_id:
+                continue
+            created = run_sort_time(item)
+            if created and created < cutoff:
+                continue
+            fingerprint = (str(item.get("status") or "").lower(), str(item.get("finishedAt") or ""))
+            cached = terminal_cache.get(run_id)
+            if cached and cached.get("fingerprint") == fingerprint:
+                result.append(cached["entry"])
+                continue
+            if ("run", run_id) not in raw:
+                continue
+            _seq, db_id, rest, value = raw[("run", run_id)]
+            decoded = cache.decode_record(value, db_id, rest, cache)
+            if not isinstance(decoded, dict):
+                continue
+            run = decoded.get("value")
+            if not isinstance(run, dict) or not run_has_agents(run):
+                continue
+            started = as_ms(run.get("startedAt")) or created
+            if not started or started < cutoff:
+                continue
+            entry = {
+                "runId": run_id,
+                "threadId": thread_id,
+                "run": run,
+                "meta": threads.get(thread_id, {}),
+                "startedAt": started,
+            }
+            result.append(entry)
+            if str(run.get("status") or "").lower() in terminal_statuses:
+                terminal_cache[run_id] = {"fingerprint": fingerprint, "entry": entry}
+    return result
+
+
+def post_replay_events(cfg, payload):
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    request = urllib.request.Request(
+        f"{cfg['url']}/api/events",
+        data=body,
+        method="POST",
+        headers={
+            "content-type": "application/json; charset=utf-8",
+            "x-swarm-key": cfg["key"],
+            "x-swarm-device": cfg["device"],
+            "user-agent": "swarm-view-sync/1.2",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            if 200 <= response.status < 300:
+                try:
+                    return True, json.loads(response.read().decode("utf-8") or "{}")
+                except Exception:
+                    return True, {}
+            return False, f"HTTP {response.status}"
+    except urllib.error.HTTPError as error:
+        return False, f"HTTP {error.code}"
+    except Exception as error:
+        return False, str(error)
+
+
+def sync_replay_events(args, sent=None, terminal_cache=None, dry_run=False):
+    cfg = load_view_config()
+    if not cfg:
+        return 0, 0
+    now_ms = int(time.time() * 1000)
+    threads = read_threads(Path(args.projects_dir))
+    entries = collect_replay_runs(threads, now_ms, terminal_cache if terminal_cache is not None else {})
+    total_new = 0
+    runs_touched = 0
+    for entry in entries:
+        run_id = entry["runId"]
+        events = build_run_events(entry["run"], entry["meta"], entry["threadId"], cfg["device"], run_id, now_ms)
+        already = sent.get(run_id) if sent is not None else None
+        fresh = [event for event in events if not already or event["id"] not in already]
+        if not fresh:
+            continue
+        runs_touched += 1
+        total_new += len(fresh)
+        if dry_run:
+            continue
+        ok, detail = post_replay_events(cfg, {"runId": run_id, "startedAt": int(entry["startedAt"]), "events": fresh})
+        if ok:
+            if sent is not None:
+                sent.setdefault(run_id, set()).update(event["id"] for event in fresh)
+        else:
+            log(f"Replay-log mislukt voor {run_id[:8]}: {detail}")
+    return total_new, runs_touched
+
+
+def sync_live_events(sessions, sent, dry_run=False):
+    """Append events for the sessions the live bridge is watching right now."""
+    cfg = load_view_config()
+    if not cfg or not sessions:
+        return 0
+    now_ms = int(time.time() * 1000)
+    total = 0
+    for session in sessions:
+        run = session.get("run") if isinstance(session, dict) else None
+        if not isinstance(run, dict):
+            continue
+        run_id = str(session.get("runId") or "")
+        if not run_id:
+            continue
+        events = build_run_events(run, session.get("meta") or {}, session.get("threadId") or "", cfg["device"], run_id, now_ms)
+        already = sent.setdefault(run_id, set())
+        fresh = [event for event in events if event["id"] not in already]
+        if not fresh:
+            continue
+        if dry_run:
+            already.update(event["id"] for event in fresh)
+            total += len(fresh)
+            continue
+        started = as_ms(run.get("startedAt")) or now_ms
+        ok, detail = post_replay_events(cfg, {"runId": run_id, "startedAt": int(started), "events": fresh})
+        if ok:
+            already.update(event["id"] for event in fresh)
+            total += len(fresh)
+        else:
+            log(f"Replay-log live mislukt voor {run_id[:8]}: {detail}")
+    return total
+
+
+def replay_event_loop(args):
+    sent = {}
+    terminal_cache = {}
+    time.sleep(4.0)
+    while True:
+        try:
+            new_events, runs_touched = sync_replay_events(args, sent=sent, terminal_cache=terminal_cache)
+            if new_events:
+                log(f"Replay-log: {new_events} gebeurtenissen voor {runs_touched} swarm(s) bijgewerkt")
+            cutoff = int(time.time() * 1000) - EVENT_RETENTION_MS
+            for run_id in list(terminal_cache):
+                if terminal_cache[run_id].get("entry", {}).get("startedAt", 0) < cutoff:
+                    terminal_cache.pop(run_id, None)
+                    sent.pop(run_id, None)
+        except Exception as error:
+            log(f"Replay-log fout: {type(error).__name__}: {short(str(error), 100)}")
+        time.sleep(EVENT_REFRESH_SECONDS)
+
+
+# ---------------------------------------------------------------------------
 # Publish
 # ---------------------------------------------------------------------------
 
@@ -2175,7 +2589,7 @@ def build_snapshot(args, seen, cloud_client=None, cloud_tracker=None):
     sessions.sort(key=lambda s: max(s["savedAt"] or 0, s["finishedAt"] or 0, as_ms(s["run"].get("startedAt"))), reverse=True)
     state = build_state(sessions, threads, now_ms, seen)
     info = "; ".join(info_parts) + f"; {len(sessions)} actieve sessies"
-    return {"state": state, "sessions": len(sessions), "info": info, "ldb_dir": str(ldb_dir) if ldb_dir else ""}
+    return {"state": state, "sessions": len(sessions), "sessions_list": sessions, "info": info, "ldb_dir": str(ldb_dir) if ldb_dir else ""}
 
 
 def main():
@@ -2200,6 +2614,8 @@ def main():
     parser.add_argument("--lock-file", default=str(DEFAULT_LOCK_FILE), help="Lockbestand tegen dubbele daemons.")
     parser.add_argument("--device", default=None, help="Apparaat-id voor de gedeelde Worker (standaard hostnaam of config device).")
     parser.add_argument("--no-cloud", action="store_true", help="Alleen lokale SQLite/IndexedDB lezen, niet de Freebuff cloud-API.")
+    parser.add_argument("--events-once", action="store_true", help="Een keer de replay-eventlogs van de afgelopen 7 dagen bijwerken en stoppen.")
+    parser.add_argument("--no-events", action="store_true", help="Geen replay-eventlogs bijhouden.")
     parser.add_argument("--watchdog", action="store_true", help="Start de brug als kindproces en herstart bij stoppen of crash.")
     parser.add_argument("--watchdog-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--stop-file", default=str(DEFAULT_STOP_FILE), help="Stopbestand voor de watchdog.")
@@ -2209,6 +2625,10 @@ def main():
     if args.watchdog:
         return run_watchdog(args, Path(args.stop_file))
     dry_run = args.dry_run or args.no_publish
+    if args.events_once:
+        new_events, runs_touched = sync_replay_events(args, sent=None, terminal_cache={}, dry_run=dry_run)
+        log(f"Replay-log: {new_events} nieuwe gebeurtenissen voor {runs_touched} swarm(s)" + (" (dry-run)" if dry_run else ""))
+        return 0
     state_path = Path(args.state)
     seen = {}
     lock_handle = None
@@ -2230,9 +2650,13 @@ def main():
             return 75 if args.watchdog_child else 0
         log(f"Gestart. Poll elke {args.interval:g}s.Projects={args.projects_dir}")
 
+    if not args.once and not dry_run and not args.no_events:
+        threading.Thread(target=replay_event_loop, args=(args,), daemon=True, name="replay-events").start()
+
     last_published_fp = None
     last_logged = None
     last_published_state = None
+    live_event_sent = {}
 
     def one_pass():
         nonlocal last_published_fp, last_logged, last_published_state
@@ -2250,6 +2674,10 @@ def main():
                 log("Geen actieve Freebuff-sessie gevonden.")
             return
         state = shrink_state(state)
+        if not dry_run:
+            live_events = sync_live_events(result.get("sessions_list") or [], live_event_sent)
+            if live_events:
+                log(f"Replay-log: {live_events} live gebeurtenissen bijgewerkt")
         fp = state_fingerprint(state)
         if args.once and dry_run:
             write_local_state(state_path, state)

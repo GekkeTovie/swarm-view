@@ -15,10 +15,10 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="./styles.css?v=6">
-  <script src="./vendor/anime.min.js?v=6" defer></script>
-  <script src="./vendor/three.min.js?v=6" defer></script>
-  <script src="./app.js?v=6" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=7">
+  <script src="./vendor/anime.min.js?v=7" defer></script>
+  <script src="./vendor/three.min.js?v=7" defer></script>
+  <script src="./app.js?v=7" defer></script>
 </head>
 <body>
   <canvas id="bg-canvas" class="bg-canvas" aria-hidden="true"></canvas>
@@ -43,6 +43,7 @@
         <button type="button" role="tab" id="tab-board" aria-controls="panel-board" aria-selected="false" tabindex="-1" data-tab="board">Board <span id="tab-count-board" class="tab-count"></span></button>
         <button type="button" role="tab" id="tab-members" aria-controls="panel-members" aria-selected="false" tabindex="-1" data-tab="members">Members <span id="tab-count-members" class="tab-count"></span></button>
         <button type="button" role="tab" id="tab-graph" aria-controls="panel-graph" aria-selected="false" tabindex="-1" data-tab="graph">Graph</button>
+        <button type="button" role="tab" id="tab-replay" aria-controls="panel-replay" aria-selected="false" tabindex="-1" data-tab="replay">Replay</button>
       </div>
     </nav>
   </header>
@@ -59,6 +60,7 @@
     <section id="panel-board" class="panel" role="tabpanel" aria-labelledby="tab-board" tabindex="0" hidden></section>
     <section id="panel-members" class="panel" role="tabpanel" aria-labelledby="tab-members" tabindex="0" hidden></section>
     <section id="panel-graph" class="panel" role="tabpanel" aria-labelledby="tab-graph" tabindex="0" hidden></section>
+    <section id="panel-replay" class="panel" role="tabpanel" aria-labelledby="tab-replay" tabindex="0" hidden></section>
     <noscript><p class="notice">Deze pagina werkt met JavaScript en leest de swarm-state van /api/state.</p></noscript>
   </main>
   <dialog id="share-dialog" class="modal" aria-labelledby="share-title">

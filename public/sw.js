@@ -1,12 +1,12 @@
 // Swarm view service worker: offline shell for the app, live network-only state.
-const CACHE = 'swarm-view-v4';
+const CACHE = 'swarm-view-v5';
 const SHELL = [
   './',
   './index.html',
-  './styles.css?v=6',
-  './app.js?v=6',
-  './vendor/anime.min.js?v=6',
-  './vendor/three.min.js?v=6',
+  './styles.css?v=7',
+  './app.js?v=7',
+  './vendor/anime.min.js?v=7',
+  './vendor/three.min.js?v=7',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',

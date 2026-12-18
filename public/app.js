@@ -3,7 +3,7 @@
 
   const POLL_MS = 1200;
   const HIDDEN_MS = 15000;
-  const TABS = ['overview', 'board', 'members', 'graph'];
+  const TABS = ['overview', 'board', 'members', 'graph', 'replay'];
   const TASK_KEYS = ['open', 'running', 'done', 'blocked'];
   const STATUS = { open: 'Open', running: 'Bezig', done: 'Klaar', blocked: 'Geblokkeerd' };
   const MEMBER = { working: 'Bezig', idle: 'Wacht', done: 'Klaar' };
@@ -1408,6 +1408,569 @@
     syncList(g.list, rows, (r) => r.id, createGraphListRow, updateGraphListRow);
   }
 
+  /* ---------- Replay (7-day event log) ---------- */
+
+  const REPLAY_SPEEDS = [1, 4, 16];
+  const replay = {
+    built: false,
+    list: [],
+    listAt: 0,
+    listLoading: false,
+    listError: '',
+    selected: null,
+    loading: false,
+    error: '',
+    playhead: 0,
+    playing: false,
+    speed: 4,
+    raf: 0,
+    lastTs: 0,
+    feedCount: -1,
+    ui: {},
+  };
+  let replayRequestId = '';
+
+  function replayStatusLabel(status) {
+    if (status === 'live') return 'Live';
+    if (status === 'done') return 'Klaar';
+    if (status === 'failed') return 'Mislukt';
+    if (status === 'cancelled') return 'Gestopt';
+    if (status === 'blocked') return 'Geblokkeerd';
+    return 'Onbekend';
+  }
+  function replayStatusClass(status) {
+    if (status === 'live') return 'chip chip-live';
+    if (status === 'failed' || status === 'blocked') return 'chip chip-warn';
+    return 'chip';
+  }
+  function replayDateTime(ms) {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('nl-NL', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  }
+  function replayClock(ms) {
+    const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  function replayOffset(ms) {
+    const total = Math.max(0, Math.round(ms / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return `${h ? `${h}:${String(m).padStart(2, '0')}` : String(m)}:${String(s).padStart(2, '0')}`;
+  }
+  function replaySummaryLine(r) {
+    const parts = [];
+    parts.push(`${r.agentCount || 0} subagent${r.agentCount === 1 ? '' : 's'}${r.waves > 1 ? ` in ${r.waves} golven` : ''}`);
+    parts.push(`${r.turns || 0} turn${r.turns === 1 ? '' : 's'}`);
+    if (r.errors) parts.push(`${r.errors} fout${r.errors === 1 ? '' : 'en'}`);
+    if (r.blocks) parts.push(`${r.blocks} blokkade${r.blocks === 1 ? '' : 's'}`);
+    if (r.queues) parts.push(`${r.queues} wachtrijmelding${r.queues === 1 ? '' : 'en'}`);
+    parts.push(`duur ${formatDuration(r.durationMs)}`);
+    if (r.tokens) parts.push(`${formatTokenNumber(r.tokens)} tokens`);
+    return parts.join(' · ');
+  }
+  function replayEventText(ev) {
+    if (ev.type === 'start') return `Swarm gestart: ${ev.title || 'Swarm'}`;
+    if (ev.type === 'turn') return `Turn ${ev.n}${ev.text ? `: ${ev.text}` : ''}`;
+    if (ev.type === 'spawn') {
+      const bits = [];
+      if (ev.wave) bits.push(`golf ${ev.wave}`);
+      if (ev.turn) bits.push(`na turn ${ev.turn}`);
+      return `Subagent ${ev.name || ev.agent} gestart${bits.length ? ` (${bits.join(', ')})` : ''}`;
+    }
+    if (ev.type === 'error') return `Fout: ${ev.text || ''}`;
+    if (ev.type === 'block') return `Blokkade: ${ev.text || ''}`;
+    if (ev.type === 'queue') return `Wachtrij: ${ev.text || ''}`;
+    if (ev.type === 'end') {
+      const label = ev.status === 'done' ? 'Afgerond' : ev.status === 'failed' ? 'Mislukt' : ev.status === 'cancelled' ? 'Gestopt' : 'Geblokkeerd';
+      const bits = [];
+      if (ev.agents) bits.push(`${ev.agents} subagent${ev.agents === 1 ? '' : 's'}`);
+      if (ev.tokens) bits.push(`${formatTokenNumber(ev.tokens)} tokens`);
+      return `${label}${bits.length ? ` (${bits.join(' · ')})` : ''}`;
+    }
+    return ev.type;
+  }
+  function setText(node, text) {
+    if (node && node.textContent !== text) node.textContent = text;
+  }
+
+  function ensureReplayBuilt() {
+    if (replay.built) return;
+    const panel = $('panel-replay');
+    if (!panel) return;
+    replay.built = true;
+    const listBlock = el('section', 'block replay-block');
+    const listHead = el('div', 'section-head');
+    listHead.append(el('h2', '', 'Replay'), el('span', 'count', '7 dagen'));
+    const lead = el('p', 'replay-lead', 'Alle swarms van de afgelopen zeven dagen. Kies een swarm en speel de tijdlijn terug.');
+    const list = el('div', 'replay-list');
+    list.setAttribute('role', 'list');
+    listBlock.append(listHead, lead, list);
+
+    const playerBlock = el('section', 'block replay-player-block');
+    playerBlock.hidden = true;
+    const back = el('button', 'btn btn-secondary btn-sm replay-back', '← Alle swarms');
+    back.type = 'button';
+    back.addEventListener('click', closeReplay);
+    const pTitle = el('h2', 'replay-title', '');
+    const pSub = el('p', 'replay-sub', '');
+    const titles = el('div', 'replay-player-titles');
+    titles.append(pTitle, pSub);
+    const pHead = el('div', 'replay-player-head');
+    pHead.append(back, titles);
+    const summary = el('p', 'replay-summary', '');
+
+    const card = el('div', 'card replay-card-player');
+    const stage = el('div', 'replay-stage');
+    const orch = el('div', 'replay-orch');
+    const orchDot = el('span', 'dot s-running');
+    const orchName = el('strong', '', 'Buffy');
+    const orchLabel = el('span', 'replay-orch-label', 'Orchestrator');
+    orch.append(orchDot, orchName, orchLabel);
+    const agentWrap = el('div', 'replay-stage-agents');
+    stage.append(orch, agentWrap);
+
+    const controls = el('div', 'replay-controls');
+    const playBtn = el('button', 'btn replay-play', 'Speel');
+    playBtn.type = 'button';
+    playBtn.setAttribute('aria-label', 'Afspelen');
+    playBtn.addEventListener('click', toggleReplayPlay);
+    const speedWrap = el('div', 'replay-speeds');
+    speedWrap.setAttribute('role', 'group');
+    speedWrap.setAttribute('aria-label', 'Snelheid');
+    const speedBtns = new Map();
+    for (const speed of REPLAY_SPEEDS) {
+      const btn = el('button', 'replay-speed', `${speed}x`);
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', String(speed === replay.speed));
+      btn.addEventListener('click', () => setReplaySpeed(speed));
+      speedBtns.set(speed, btn);
+      speedWrap.append(btn);
+    }
+    const clock = el('span', 'replay-clock mono', '00:00 / 00:00');
+    controls.append(playBtn, speedWrap, clock);
+
+    const timeline = el('div', 'replay-timeline');
+    const track = el('div', 'replay-track');
+    const progress = el('div', 'replay-progress');
+    const markers = el('div', 'replay-markers');
+    const range = el('input', 'replay-range');
+    range.type = 'range';
+    range.min = '0';
+    range.max = '1000';
+    range.step = '1';
+    range.value = '0';
+    range.setAttribute('aria-label', 'Tijdlijnpositie');
+    range.addEventListener('input', () => {
+      if (!replay.selected) return;
+      replay.playhead = (Number(range.value) / 1000) * Math.max(1, replay.selected.durationMs);
+      renderReplayAt();
+    });
+    track.append(progress, markers);
+    const legend = el('div', 'replay-legend');
+    for (const [cls, text] of [['spawn', 'Subagent'], ['turn', 'Turn'], ['error', 'Fout'], ['block', 'Blokkade'], ['queue', 'Wachtrij']]) {
+      const item = el('span', 'replay-legend-item');
+      item.append(el('span', `replay-dot ${cls}`), document.createTextNode(text));
+      legend.append(item);
+    }
+    const nowLine = el('p', 'replay-now', '');
+    nowLine.setAttribute('role', 'status');
+    timeline.append(track, range, legend, nowLine);
+
+    const stats = el('div', 'replay-stats');
+    const statRefs = {};
+    for (const [key, label] of [['turns', 'Turns'], ['agents', 'Subagents'], ['errors', 'Fouten'], ['blocks', 'Blokkades'], ['queues', 'Wachtrij'], ['elapsed', 'Verstreken']]) {
+      const box = el('div', 'replay-stat');
+      const value = el('strong', 'replay-stat-value', '0');
+      box.append(value, el('span', 'replay-stat-label', label));
+      stats.append(box);
+      statRefs[key] = value;
+    }
+    card.append(stage, controls, timeline, stats);
+
+    const cols = el('div', 'replay-cols');
+    const feedBlock = el('section', 'block replay-feed-block');
+    const feedHead = el('h3', '', 'Gebeurtenissen');
+    const feed = el('ol', 'replay-feed');
+    feedBlock.append(feedHead, feed);
+    const agentBlock = el('section', 'block replay-agents-block');
+    const agentHead = el('h3', '', 'Subagents');
+    const agentList = el('ul', 'replay-agent-list');
+    agentBlock.append(agentHead, agentList);
+    cols.append(feedBlock, agentBlock);
+
+    playerBlock.append(pHead, summary, card, cols);
+    const note = el('p', 'replay-note', '');
+    note.hidden = true;
+    panel.replaceChildren(listBlock, playerBlock, note);
+    replay.ui = {
+      listBlock, list, playerBlock, back, pTitle, pSub, summary, card, stage, orch, orchDot, orchLabel, agentWrap,
+      playBtn, speedWrap, speedBtns, clock, track, progress, markers, range, legend, nowLine, stats, statRefs,
+      feed, agentList, agentBlock, feedBlock, note,
+    };
+    renderReplayList();
+  }
+
+  function renderReplayList() {
+    const u = replay.ui;
+    if (!u.list) return;
+    if (replay.listLoading && !replay.list.length) {
+      u.list.replaceChildren(el('p', 'replay-note', 'Swarms laden…'));
+      return;
+    }
+    if (replay.listError && !replay.list.length) {
+      const box = el('p', 'replay-note replay-note-err', replay.listError);
+      const retry = el('button', 'btn btn-secondary btn-sm', 'Opnieuw proberen');
+      retry.type = 'button';
+      retry.addEventListener('click', () => loadReplayList(true));
+      box.append(' ', retry);
+      u.list.replaceChildren(box);
+      return;
+    }
+    if (!replay.list.length) {
+      u.list.replaceChildren(el('p', 'replay-note', 'Nog geen swarms in de afgelopen zeven dagen. Zodra de brug een swarm met subagents ziet, verschijnt die hier.'));
+      return;
+    }
+    u.list.replaceChildren();
+    for (const r of replay.list) {
+      const card = el('button', 'replay-item');
+      card.type = 'button';
+      card.setAttribute('role', 'listitem');
+      card.setAttribute('data-replay', r.id);
+      card.addEventListener('click', () => openReplay(r.id));
+      const top = el('span', 'replay-item-top');
+      top.append(el('span', 'replay-item-title', r.title || 'Swarm'));
+      top.append(el('span', replayStatusClass(r.status), replayStatusLabel(r.status)));
+      const sub = el('span', 'replay-item-sub', [replayDateTime(r.startedAtMs), r.device, r.model].filter(Boolean).join(' · '));
+      const summary = el('span', 'replay-item-summary', replaySummaryLine(r));
+      const tags = el('span', 'replay-item-tags');
+      if (r.agentCount) tags.append(el('span', 'replay-tag', `${r.agentCount} subagent${r.agentCount === 1 ? '' : 's'}`));
+      if (r.turns) tags.append(el('span', 'replay-tag', `${r.turns} turn${r.turns === 1 ? '' : 's'}`));
+      if (r.errors) tags.append(el('span', 'replay-tag tag-error', `${r.errors} fout${r.errors === 1 ? '' : 'en'}`));
+      if (r.blocks) tags.append(el('span', 'replay-tag tag-block', `${r.blocks} blokkade${r.blocks === 1 ? '' : 's'}`));
+      if (r.queues) tags.append(el('span', 'replay-tag tag-queue', `${r.queues} wachtrij`));
+      tags.append(el('span', 'replay-tag tag-duration', formatDuration(r.durationMs)));
+      card.append(top, sub, summary, tags);
+      u.list.append(card);
+    }
+  }
+
+  async function loadReplayList(force) {
+    if (replay.listLoading) return;
+    if (!force && replay.list.length && Date.now() - replay.listAt < 15000) return;
+    replay.listLoading = true;
+    replay.listError = '';
+    if (!replay.list.length) renderReplayList();
+    try {
+      const res = await fetch('/api/replays', { cache: 'no-store' });
+      if (res.status === 401) {
+        location.href = '/pair';
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      replay.list = Array.isArray(data.replays) ? data.replays : [];
+      replay.listAt = Date.now();
+    } catch (err) {
+      replay.listError = 'Replay-lijst niet geladen.';
+    } finally {
+      replay.listLoading = false;
+      if (!replay.selected) renderReplayList();
+    }
+  }
+
+  function updateReplayHash() {
+    if (activeTab === 'replay') setHash('replay', replayRequestId || null);
+  }
+
+  async function openReplay(id) {
+    ensureReplayBuilt();
+    stopReplayPlayback();
+    replayRequestId = id;
+    replay.loading = true;
+    replay.error = '';
+    replay.selected = null;
+    replay.playhead = 0;
+    replay.feedCount = -1;
+    updateReplayHash();
+    const u = replay.ui;
+    u.listBlock.hidden = true;
+    u.playerBlock.hidden = true;
+    u.note.hidden = false;
+    u.note.className = 'replay-note';
+    u.note.textContent = 'Replay laden…';
+    try {
+      const segments = String(id).split('/').map(encodeURIComponent).join('/');
+      const res = await fetch(`/api/replay/${segments}`, { cache: 'no-store' });
+      if (res.status === 401) {
+        location.href = '/pair';
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.replay) throw new Error(data.error || `HTTP ${res.status}`);
+      if (replayRequestId !== id) return;
+      const r = data.replay;
+      r.events = (Array.isArray(r.events) ? r.events : []).slice().sort((a, b) => (a.t - b.t));
+      const first = r.events.length ? Number(r.events[0].t) : Number(r.startedAtMs);
+      const last = r.events.length ? Number(r.events[r.events.length - 1].t) : Number(r.endedAtMs);
+      r.startedAtMs = Number(r.startedAtMs) || first;
+      r.endedAtMs = Number(r.endedAtMs) || last;
+      r.durationMs = Math.max(1000, r.endedAtMs - r.startedAtMs);
+      replay.selected = r;
+      replay.speed = r.durationMs > 20 * 60 * 1000 ? 16 : 4;
+      replay.playhead = 0;
+      replay.loading = false;
+      replay.feedCount = -1;
+      renderReplayPlayer();
+      playReplay();
+    } catch (err) {
+      if (replayRequestId !== id) return;
+      replay.loading = false;
+      replay.error = err.message || 'Replay niet geladen.';
+      u.note.hidden = false;
+      u.note.className = 'replay-note replay-note-err';
+      u.note.textContent = `Replay niet geladen: ${replay.error}`;
+    }
+  }
+
+  function closeReplay() {
+    stopReplayPlayback();
+    replayRequestId = '';
+    replay.selected = null;
+    replay.playhead = 0;
+    replay.error = '';
+    updateReplayHash();
+    const u = replay.ui;
+    u.playerBlock.hidden = true;
+    u.listBlock.hidden = false;
+    u.note.hidden = true;
+    renderReplayList();
+    loadReplayList(true);
+  }
+
+  function setReplaySpeed(speed) {
+    replay.speed = speed;
+    for (const [value, btn] of replay.ui.speedBtns || []) btn.setAttribute('aria-pressed', String(value === speed));
+  }
+
+  function updatePlayButton() {
+    const u = replay.ui;
+    if (!u.playBtn) return;
+    const atEnd = replay.selected && replay.playhead >= replay.selected.durationMs;
+    const label = replay.playing ? 'Pauze' : (atEnd ? 'Opnieuw' : 'Speel');
+    if (u.playBtn.textContent !== label) u.playBtn.textContent = label;
+    u.playBtn.setAttribute('aria-label', replay.playing ? 'Pauzeren' : 'Afspelen');
+    u.playBtn.classList.toggle('is-playing', replay.playing);
+  }
+  function stopReplayPlayback() {
+    replay.playing = false;
+    replay.lastTs = 0;
+    if (replay.raf) cancelAnimationFrame(replay.raf);
+    replay.raf = 0;
+    updatePlayButton();
+  }
+  function replayTick(ts) {
+    if (!replay.playing || !replay.selected) return;
+    const dt = replay.lastTs ? Math.min(250, ts - replay.lastTs) : 0;
+    replay.lastTs = ts;
+    const dur = Math.max(1, replay.selected.durationMs);
+    replay.playhead = Math.min(dur, replay.playhead + dt * replay.speed);
+    if (replay.playhead >= dur) {
+      replay.playhead = dur;
+      replay.playing = false;
+      replay.lastTs = 0;
+    }
+    renderReplayAt();
+    if (replay.playing) replay.raf = requestAnimationFrame(replayTick);
+    else {
+      replay.raf = 0;
+      updatePlayButton();
+    }
+  }
+  function playReplay() {
+    if (!replay.selected || replay.playing) return;
+    if (replay.playhead >= replay.selected.durationMs) {
+      replay.playhead = 0;
+      replay.feedCount = -1;
+    }
+    replay.playing = true;
+    replay.lastTs = 0;
+    updatePlayButton();
+    if (replay.raf) cancelAnimationFrame(replay.raf);
+    replay.raf = requestAnimationFrame(replayTick);
+  }
+  function toggleReplayPlay() {
+    if (!replay.selected) return;
+    if (replay.playing) stopReplayPlayback();
+    else playReplay();
+  }
+
+  function renderReplayPlayer() {
+    const r = replay.selected;
+    const u = replay.ui;
+    if (!r || !u.playerBlock) return;
+    u.listBlock.hidden = true;
+    u.note.hidden = true;
+    u.playerBlock.hidden = false;
+    u.pTitle.textContent = r.title || 'Swarm';
+    u.pSub.textContent = [replayStatusLabel(r.status), replayDateTime(r.startedAtMs), r.device, r.model].filter(Boolean).join(' · ');
+    u.summary.textContent = replaySummaryLine(r);
+    for (const [speed, btn] of u.speedBtns) btn.setAttribute('aria-pressed', String(speed === replay.speed));
+    const dur = Math.max(1, r.durationMs);
+    u.markers.replaceChildren();
+    for (const ev of r.events) {
+      if (!['spawn', 'turn', 'error', 'block', 'queue'].includes(ev.type)) continue;
+      const marker = el('button', `replay-marker replay-dot ${ev.type}`);
+      marker.type = 'button';
+      const pct = Math.max(0, Math.min(100, ((ev.t - r.startedAtMs) / dur) * 100));
+      marker.style.left = `${pct.toFixed(2)}%`;
+      const label = `${replayOffset(ev.t - r.startedAtMs)} · ${replayEventText(ev)}`;
+      marker.setAttribute('aria-label', label);
+      marker.title = label;
+      marker.addEventListener('click', () => {
+        replay.playhead = Math.max(0, Math.min(dur, ev.t - r.startedAtMs));
+        replay.feedCount = -1;
+        renderReplayAt();
+      });
+      u.markers.append(marker);
+    }
+    u.agentWrap.replaceChildren();
+    u.feed.replaceChildren();
+    u.agentList.replaceChildren();
+    replay.feedCount = -1;
+    for (const ev of r.events) {
+      if (ev.type !== 'spawn') continue;
+      const key = ev.agent || ev.name || '';
+      const hue = hashString(`${r.id}|${key}`) % 360;
+      const tile = el('div', 'replay-agent');
+      tile.style.setProperty('--agent-hue', String(hue));
+      tile.dataset.agent = key;
+      const dot = el('span', 'dot s-open');
+      const name = el('strong', 'replay-agent-name', ev.name || key || 'Subagent');
+      const meta = el('span', 'replay-agent-meta', [ev.wave ? `Golf ${ev.wave}` : '', ev.turn ? `na turn ${ev.turn}` : ''].filter(Boolean).join(' · '));
+      tile.append(dot, name, meta);
+      tile._ev = ev;
+      tile._dot = dot;
+      u.agentWrap.append(tile);
+      const row = el('li', 'replay-agent-row');
+      row.dataset.agent = key;
+      const rowDot = el('span', 'dot s-open');
+      const rowMeta = el('span', 'replay-agent-meta', '');
+      row.append(rowDot, el('strong', '', ev.name || key || 'Subagent'), rowMeta);
+      row._ev = ev;
+      row._dot = rowDot;
+      row._meta = rowMeta;
+      u.agentList.append(row);
+    }
+    if (!u.agentList.children.length) u.agentList.append(el('li', 'replay-agent-empty', 'Geen subagents in deze swarm.'));
+    updatePlayButton();
+    renderReplayAt();
+  }
+
+  function renderReplayAt() {
+    const r = replay.selected;
+    const u = replay.ui;
+    if (!r || !u.playerBlock || !u.range) return;
+    const dur = Math.max(1, r.durationMs);
+    const offset = Math.max(0, Math.min(dur, replay.playhead));
+    const t = r.startedAtMs + offset;
+    const pct = Math.max(0, Math.min(1, offset / dur));
+    u.progress.style.transform = `scaleX(${pct})`;
+    if (document.activeElement !== u.range) u.range.value = String(Math.round(pct * 1000));
+    setText(u.clock, `${replayClock(offset)} / ${replayClock(dur)}`);
+    let turns = 0, agents = 0, errors = 0, blocks = 0, queues = 0;
+    const visible = [];
+    for (const ev of r.events) {
+      if (ev.t > t) break;
+      visible.push(ev);
+      if (ev.type === 'turn') turns += 1;
+      else if (ev.type === 'spawn') agents += 1;
+      else if (ev.type === 'error') errors += 1;
+      else if (ev.type === 'block') blocks += 1;
+      else if (ev.type === 'queue') queues += 1;
+    }
+    setText(u.statRefs.turns, String(turns));
+    setText(u.statRefs.agents, `${agents}/${r.agentCount || agents}`);
+    setText(u.statRefs.errors, String(errors));
+    setText(u.statRefs.blocks, String(blocks));
+    setText(u.statRefs.queues, String(queues));
+    setText(u.statRefs.elapsed, replayOffset(offset));
+    const endT = r.endedAtMs;
+    const ended = r.status !== 'live';
+    u.orchDot.className = `dot ${offset >= dur ? 's-done' : 's-running'}`;
+    u.orch.classList.toggle('is-live', !(ended && offset >= dur));
+    for (const tile of u.agentWrap.children) {
+      const ev = tile._ev;
+      if (!ev) continue;
+      const spawned = ev.t <= t;
+      tile.hidden = !spawned;
+      if (!spawned) continue;
+      const failed = ['failed', 'error', 'blocked'].includes(String(ev.status || '').toLowerCase());
+      const activeUntil = ev.dur ? Math.min(endT, ev.t + ev.dur) : endT;
+      const active = !failed && t < activeUntil;
+      tile.classList.toggle('is-active', active);
+      tile.classList.toggle('is-failed', failed);
+      if (tile._dot) tile._dot.className = `dot ${failed ? 's-blocked' : active ? 's-running' : 's-done'}`;
+      if (tile._meta) {
+        const metaText = [ev.wave ? `Golf ${ev.wave}` : '', ev.turn ? `na turn ${ev.turn}` : '', ev.dur ? formatDuration(ev.dur) : ''].filter(Boolean).join(' · ');
+        setText(tile._meta, metaText);
+      }
+    }
+    for (const row of u.agentList.children) {
+      const ev = row._ev;
+      if (!ev) continue;
+      const spawned = ev.t <= t;
+      row.hidden = !spawned;
+      if (!spawned) continue;
+      const failed = ['failed', 'error', 'blocked'].includes(String(ev.status || '').toLowerCase());
+      const activeUntil = ev.dur ? Math.min(endT, ev.t + ev.dur) : endT;
+      const active = !failed && t < activeUntil;
+      if (row._dot) row._dot.className = `dot ${failed ? 's-blocked' : active ? 's-running' : 's-done'}`;
+      if (row._meta) {
+        const metaText = [`+${replayOffset(ev.t - r.startedAtMs)}`, ev.role || 'subagent', ev.wave ? `golf ${ev.wave}` : '', ev.turn ? `turn ${ev.turn}` : '', ev.dur ? formatDuration(ev.dur) : ''].filter(Boolean).join(' · ');
+        setText(row._meta, metaText);
+      }
+    }
+    if (visible.length !== replay.feedCount) {
+      replay.feedCount = visible.length;
+      u.feed.replaceChildren();
+      const startIdx = Math.max(0, visible.length - 140);
+      for (let i = startIdx; i < visible.length; i++) {
+        const ev = visible[i];
+        const li = el('li', `replay-feed-item feed-${ev.type}`);
+        li.append(el('time', 'replay-feed-time mono', `+${replayOffset(ev.t - r.startedAtMs)}`));
+        const body = el('span', 'replay-feed-body');
+        body.append(el('span', `replay-dot ${ev.type}`), el('span', 'replay-feed-text', replayEventText(ev)));
+        li.append(body);
+        u.feed.append(li);
+      }
+      if (u.feed.lastElementChild) u.feed.lastElementChild.classList.add('is-latest');
+      u.feedBlock.scrollTop = u.feedBlock.scrollHeight;
+    }
+    const last = visible.length ? visible[visible.length - 1] : null;
+    setText(u.nowLine, last ? `Nu · +${replayOffset(last.t - r.startedAtMs)} · ${replayEventText(last)}` : 'Nog geen gebeurtenis op dit punt.');
+  }
+
+  function syncReplay() {
+    ensureReplayBuilt();
+    const u = replay.ui;
+    if (!u.listBlock) return;
+    if (replay.selected) {
+      u.listBlock.hidden = true;
+      u.playerBlock.hidden = false;
+      return;
+    }
+    if (!replay.loading) {
+      u.listBlock.hidden = false;
+      u.playerBlock.hidden = true;
+    }
+    renderReplayList();
+  }
+
   /* ---------- Ambient three.js particle field ---------- */
 
   function initBackground() {
@@ -2307,7 +2870,10 @@
   function renderMessages() {
     clearBuilt();
     $('loading').hidden = true;
-    for (const t of TABS) $(`panel-${t}`).replaceChildren(messageBox(mode));
+    for (const t of TABS) {
+      if (t === 'replay') continue;
+      $(`panel-${t}`).replaceChildren(messageBox(mode));
+    }
   }
   function syncAll() {
     syncOverview();
@@ -2321,7 +2887,10 @@
       if (mode === 'loading') {
         $('loading').hidden = false;
         clearBuilt();
-        for (const t of TABS) $(`panel-${t}`).replaceChildren();
+        for (const t of TABS) {
+          if (t === 'replay') continue;
+          $(`panel-${t}`).replaceChildren();
+        }
       } else {
         renderMessages();
       }
@@ -2365,19 +2934,27 @@
   }
 
   function setHash(tab, memberId) {
-    const hash = tab === 'members' && memberId ? `#members/${encodeURIComponent(memberId)}` : `#${tab}`;
+    const hash = tab === 'members' && memberId
+      ? `#members/${encodeURIComponent(memberId)}`
+      : tab === 'replay' && memberId ? `#replay/${encodeURIComponent(memberId)}` : `#${tab}`;
     if (location.hash !== hash) history.replaceState(null, '', hash);
   }
   function parseHash() {
     const raw = location.hash.slice(1);
     const slash = raw.indexOf('/');
     const tab = slash >= 0 ? raw.slice(0, slash) : raw;
-    const sub = slash >= 0 ? decodeURIComponent(raw.slice(slash + 1)) : '';
+    let sub = '';
+    if (slash >= 0) {
+      try { sub = decodeURIComponent(raw.slice(slash + 1)); } catch { sub = raw.slice(slash + 1); }
+    }
     if (TABS.includes(tab)) activeTab = tab;
     if (tab === 'members' && sub) selectedMember = sub;
+    if (tab === 'replay') replayRequestId = sub;
   }
   function activate(tab, focus) {
-    activeTab = TABS.includes(tab) ? tab : 'overview';
+    const nextTab = TABS.includes(tab) ? tab : 'overview';
+    if (activeTab === 'replay' && nextTab !== 'replay' && replay.built) stopReplayPlayback();
+    activeTab = nextTab;
     for (const t of TABS) {
       const btn = $(`tab-${t}`);
       const on = t === activeTab;
@@ -2386,7 +2963,25 @@
       $(`panel-${t}`).hidden = !on;
       if (on && focus) btn.focus();
     }
-    setHash(activeTab, activeTab === 'members' ? selectedMember : null);
+    if (activeTab === 'replay') {
+      ensureReplayBuilt();
+      if (!location.hash.startsWith('#replay/') && replayRequestId) {
+        stopReplayPlayback();
+        replayRequestId = '';
+        replay.selected = null;
+        replay.loading = false;
+        replay.ui.playerBlock.hidden = true;
+        replay.ui.listBlock.hidden = false;
+        replay.ui.note.hidden = true;
+      }
+    }
+    setHash(activeTab, activeTab === 'members' ? selectedMember : activeTab === 'replay' ? replayRequestId : null);
+    if (activeTab === 'replay') {
+      loadReplayList();
+      if (replayRequestId && (!replay.selected || replay.selected.id !== replayRequestId)) openReplay(replayRequestId);
+      else syncReplay();
+      return;
+    }
     if (mode === 'full' && state) {
       ensureBuilt();
       if (activeTab === 'members') syncMembers();
@@ -2482,4 +3077,7 @@
   renderAll();
   initBackground();
   load();
+  setInterval(() => {
+    if (activeTab === 'replay' && !replay.selected && !document.hidden) loadReplayList(true);
+  }, 20000);
 })();
